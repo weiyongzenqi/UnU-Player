@@ -51,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,6 +77,7 @@ import io.github.weiyongzenqi.unuplayer.core.media.MediaSourceKind
 import io.github.weiyongzenqi.unuplayer.core.media.PlayableMedia
 import io.github.weiyongzenqi.unuplayer.domain.SettingsRepository
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
+import io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
 import io.github.weiyongzenqi.unuplayer.domain.ScrapeTriggerMode
 import io.github.weiyongzenqi.unuplayer.domain.WebDavConnection
 import io.github.weiyongzenqi.unuplayer.core.platform.AppNotif
@@ -187,6 +189,10 @@ actual fun AnimeScreen(
 
     // 批量任务由进程级协调器持有，页面只负责发起和订阅状态。
     fun batchScrape(lib: LibraryConfig) {
+        if (!settings.recognizeAnime) {
+            AppNotif.toast(RECOGNIZE_ANIME_DISABLED_MESSAGE)
+            return
+        }
         batchScrapeCoordinator.start(
             library = lib,
             scraper = onlineScraper,
@@ -200,9 +206,14 @@ actual fun AnimeScreen(
     // 对**刚结束扫描的库**(scanState.libraryId)缺元数据番剧批量在线刮削(命中即应用, 模糊留待手动)。
     // 用 scanState.libraryId 而非当前选中库, 避免"扫描 A 库中切到 B 库"时给没扫过的 B 库误触发。
     var wasScanning by remember { mutableStateOf(scanState.isScanning) }
-    LaunchedEffect(scanState.isScanning, triggerMode, selectedLibraryId, onlineScraper, libraries) {
+    LaunchedEffect(settings.recognizeAnime) {
+        // 关闭番剧识别立即停止正在进行的在线批量刮削。
+        if (!settings.recognizeAnime) batchScrapeCoordinator.stop()
+    }
+    LaunchedEffect(scanState.isScanning, triggerMode, selectedLibraryId, onlineScraper, libraries, settings.recognizeAnime) {
         val finished = wasScanning && !scanState.isScanning
         wasScanning = scanState.isScanning
+        if (!settings.recognizeAnime) return@LaunchedEffect
         if (!finished || batchState.isRunning) return@LaunchedEffect
         if (triggerMode == ScrapeTriggerMode.LAZY) return@LaunchedEffect
         val finishedLibId = scanState.libraryId ?: return@LaunchedEffect
@@ -222,11 +233,21 @@ actual fun AnimeScreen(
     }
     var hiddenShows by remember { mutableStateOf<List<ListShowsByLibrary>>(emptyList()) }
     var showHidden by remember { mutableStateOf(false) }
+    var loadedShowsLibraryId by remember { mutableStateOf<Long?>(null) }
     var loading by remember { mutableStateOf(false) }
+    // 加载失败与"真没有番剧"分开显示: 失败保留错误原因并可重试。
+    var librariesError by remember { mutableStateOf<String?>(null) }
+    var librariesReloadToken by remember { mutableLongStateOf(0L) }
+    var listError by remember { mutableStateOf<String?>(null) }
+    var listRetryToken by remember { mutableLongStateOf(0L) }
     var selectedShowId by rememberSaveable { mutableStateOf<Long?>(null) }
     var selectedShowLibraryId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var addDialogBusy by remember { mutableStateOf(false) }
+    var addDialogError by remember { mutableStateOf<String?>(null) }
     var showEditDialog by remember { mutableStateOf(false) }
+    var editDialogBusy by remember { mutableStateOf(false) }
+    var editDialogError by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var sourceAvailable by remember { mutableStateOf(false) }
     // 对话框用的 WebDAV 连接列表
@@ -266,15 +287,23 @@ actual fun AnimeScreen(
             .onSuccess { webDavConnections = it }
     }
 
-    // 加载刮削库列表; 首次未选默认取首个, 已选但被删则回落首个
-    LaunchedEffect(Unit) {
-        libraries = runSuspendCatching { scrapedRepo.listLibraries() }.getOrDefault(emptyList())
-        when {
-            selectedLibraryId == null && libraries.isNotEmpty() ->
-                selectedLibraryId = libraries.first().id
-            selectedLibraryId != null && libraries.none { it.id == selectedLibraryId } ->
-                selectedLibraryId = libraries.firstOrNull()?.id
-        }
+    // 加载刮削库列表; 首次未选默认取首个, 已选但被删则回落首个。
+    // 失败保留错误并支持重试, 不能显示成"还没有刮削库"。
+    LaunchedEffect(librariesReloadToken) {
+        librariesError = null
+        runSuspendCatching { scrapedRepo.listLibraries() }
+            .onSuccess { loaded ->
+                libraries = loaded
+                when {
+                    selectedLibraryId == null && loaded.isNotEmpty() ->
+                        selectedLibraryId = loaded.first().id
+                    selectedLibraryId != null && loaded.none { it.id == selectedLibraryId } ->
+                        selectedLibraryId = loaded.firstOrNull()?.id
+                }
+            }
+            .onFailure { error ->
+                librariesError = "媒体库加载失败：${error.message ?: "请稍后重试"}"
+            }
     }
 
     LaunchedEffect(selectedLibrary) {
@@ -284,22 +313,37 @@ actual fun AnimeScreen(
         } ?: false
     }
 
-    // 加载番剧列表 + 隐藏段(选中库变化时); 隐藏段始终加载以显示数量
-    LaunchedEffect(selectedLibrary, settings.posterWallSortBy, listRefreshToken) {
+    // 加载番剧列表 + 隐藏段(选中库变化时); 隐藏段始终加载以显示数量。
+    // 失败保留已有列表并显示错误+重试, 不把读取失败伪装成空库。
+    LaunchedEffect(selectedLibrary, settings.posterWallSortBy, listRefreshToken, listRetryToken) {
         if (selectedLibrary != null) {
+            if (loadedShowsLibraryId != selectedLibrary.id) {
+                shows = emptyList()
+                hiddenShows = emptyList()
+                loadedShowsLibraryId = null
+            }
             loading = true
-            val loadedShows = runSuspendCatching {
+            listError = null
+            val showsResult = runSuspendCatching {
                 mergeLogicalShowCards(scrapedRepo.listShows(selectedLibrary.id, settings.posterWallSortBy))
-            }.getOrDefault(emptyList())
-            val loadedHiddenShows = runSuspendCatching {
+            }
+            val hiddenResult = runSuspendCatching {
                 mergeLogicalShowCards(scrapedRepo.listHidden(selectedLibrary.id))
-            }.getOrDefault(emptyList())
-            shows = loadedShows
-            hiddenShows = loadedHiddenShows
+            }
+            val failure = showsResult.exceptionOrNull() ?: hiddenResult.exceptionOrNull()
+            if (failure != null) {
+                listError = "番剧列表加载失败：${failure.message ?: "请稍后重试"}"
+            } else {
+                shows = showsResult.getOrDefault(emptyList())
+                hiddenShows = hiddenResult.getOrDefault(emptyList())
+                loadedShowsLibraryId = selectedLibrary.id
+            }
             loading = false
         } else {
             shows = emptyList()
             hiddenShows = emptyList()
+            loadedShowsLibraryId = null
+            listError = null
             loading = false
         }
     }
@@ -312,7 +356,11 @@ actual fun AnimeScreen(
     // 任一成功 bump listRefreshToken 让列表重查(card_poster_path 会带上新下载的本地季照)。
     // 收敛性: 刷新产生新列表实例重启本 effect, 但失败/成功者已被守卫标记、成功者已有 card_poster_path,
     // 第二轮过滤后为空即止——不存在无限循环。
-    LaunchedEffect(shows, onlineScraper) {
+    LaunchedEffect(shows, loadedShowsLibraryId, selectedLibrary?.id, onlineScraper, settings.recognizeAnime) {
+        // 番剧识别关闭=纯播放器模式: 不下载在线封面。
+        if (!settings.recognizeAnime) return@LaunchedEffect
+        val currentLibraryId = selectedLibrary?.id ?: return@LaunchedEffect
+        if (loadedShowsLibraryId != currentLibraryId) return@LaunchedEffect
         val pending = shows.filter {
             it.card_poster_path == null && !it.card_remote_poster_url.isNullOrBlank() &&
                 it.card_remote_poster_season != null
@@ -354,16 +402,24 @@ actual fun AnimeScreen(
     // ★流式加载: 扫描中 foundShows 变化 / 扫描完成(isScanning 转换)时刷新列表(番剧陆续出现 + 最终完整)
     // 仅刷新被扫描的当前库; listShows 本地 DB 查询有索引, 扫描节奏天然限速, 不刷爆
     val scanRefreshBatch = scanState.foundShows / 10
-    LaunchedEffect(scanRefreshBatch, scanState.isScanning) {
+    LaunchedEffect(scanRefreshBatch, scanState.isScanning, selectedLibrary?.id, settings.posterWallSortBy) {
         val lib = selectedLibrary ?: return@LaunchedEffect
+        val sortBy = settings.posterWallSortBy
         if (scanState.libraryId == lib.id) {
-            val loadedShows = runSuspendCatching {
-                mergeLogicalShowCards(scrapedRepo.listShows(lib.id, settings.posterWallSortBy))
-            }.getOrDefault(shows)
-            val loadedHiddenShows = runSuspendCatching { mergeLogicalShowCards(scrapedRepo.listHidden(lib.id)) }
-                .getOrDefault(hiddenShows)
-            shows = loadedShows
-            hiddenShows = loadedHiddenShows
+            val showsResult = runSuspendCatching {
+                mergeLogicalShowCards(scrapedRepo.listShows(lib.id, sortBy))
+            }
+            val hiddenResult = runSuspendCatching { mergeLogicalShowCards(scrapedRepo.listHidden(lib.id)) }
+            if (selectedLibrary?.id != lib.id || settings.posterWallSortBy != sortBy) return@LaunchedEffect
+            val failure = showsResult.exceptionOrNull() ?: hiddenResult.exceptionOrNull()
+            if (failure != null) {
+                listError = "番剧列表刷新失败：${failure.message ?: "请稍后重试"}"
+            } else {
+                shows = showsResult.getOrDefault(shows)
+                hiddenShows = hiddenResult.getOrDefault(hiddenShows)
+                loadedShowsLibraryId = lib.id
+                listError = null
+            }
         }
     }
 
@@ -386,7 +442,7 @@ actual fun AnimeScreen(
         PosterWallListContent(
             libraries = libraries,
             selectedLibrary = selectedLibrary,
-            shows = shows,
+            shows = if (selectedLibrary != null && loadedShowsLibraryId == selectedLibrary.id) shows else emptyList(),
             isSearching = isSearching,
             searchQuery = searchQuery,
             searchScope = searchScope,
@@ -394,12 +450,16 @@ actual fun AnimeScreen(
             onSearchQueryChange = { searchQuery = it },
             onSearchScopeChange = { searchScope = it },
             mediaSourceCache = mediaSourceCache,
-            hiddenShows = hiddenShows,
+            hiddenShows = if (selectedLibrary != null && loadedShowsLibraryId == selectedLibrary.id) hiddenShows else emptyList(),
             showHidden = showHidden,
             onToggleHidden = onToggleHidden,
             loading = loading,
+            librariesError = librariesError,
+            listError = listError,
+            onRetryLibraries = { librariesReloadToken++ },
+            onRetryList = { listRetryToken++ },
             isScanning = isScanning,
-            scanStatus = scanState.status,
+            scanStatus = if (scanState.libraryId == selectedLibrary?.id) scanState.status else "",
             settings = settings,
             gridState = gridState,
             canScan = canScan,
@@ -466,24 +526,46 @@ actual fun AnimeScreen(
     if (showAddDialog) {
         AddLibraryDialog(
             webDavConnections = webDavConnections,
+            busy = addDialogBusy,
+            errorMessage = addDialogError,
             onConfirm = { name, sourceKind, connectionId, localUri, rootPath, scanMode, anchorFilenames ->
+                if (addDialogBusy) return@AddLibraryDialog
+                addDialogBusy = true
+                addDialogError = null
                 scope.launch {
-                    val newId = scrapedRepo.addLibrary(
-                        name = name,
-                        sourceKind = sourceKind,
-                        connectionId = connectionId,
-                        localUri = localUri,
-                        rootPath = rootPath,
-                        scanDepth = settings.posterWallScanDepth,
-                        scanMode = scanMode,
-                        anchorFilenames = anchorFilenames,
-                    )
-                    libraries = runSuspendCatching { scrapedRepo.listLibraries() }.getOrDefault(libraries)
-                    selectedLibraryId = newId
+                    val added = runSuspendCatching {
+                        scrapedRepo.addLibrary(
+                            name = name,
+                            sourceKind = sourceKind,
+                            connectionId = connectionId,
+                            localUri = localUri,
+                            rootPath = rootPath,
+                            scanDepth = settings.posterWallScanDepth,
+                            scanMode = scanMode,
+                            anchorFilenames = anchorFilenames,
+                        )
+                    }
+                    added.onSuccess { newId ->
+                        runSuspendCatching { scrapedRepo.listLibraries() }
+                            .onSuccess { loaded ->
+                                libraries = loaded
+                                librariesError = null
+                                selectedLibraryId = newId.takeIf { id -> loaded.any { it.id == id } }
+                                    ?: selectedLibraryId?.takeIf { id -> loaded.any { it.id == id } }
+                                    ?: loaded.firstOrNull()?.id
+                            }
+                            .onFailure { error ->
+                                librariesError = "媒体库列表刷新失败：${error.message ?: "请稍后重试"}"
+                            }
+                        addDialogBusy = false
+                        showAddDialog = false
+                    }.onFailure { error ->
+                        addDialogBusy = false
+                        addDialogError = "添加失败：${error.message ?: "未知错误"}"
+                    }
                 }
-                showAddDialog = false
             },
-            onDismiss = { showAddDialog = false },
+            onDismiss = { if (!addDialogBusy) { showAddDialog = false; addDialogError = null } },
         )
     }
 
@@ -491,14 +573,34 @@ actual fun AnimeScreen(
         val editing = selectedLibrary
         EditLibraryDialog(
             library = editing,
+            busy = editDialogBusy,
+            errorMessage = editDialogError,
             onConfirm = { name, rootPath ->
+                if (editDialogBusy) return@EditLibraryDialog
+                editDialogBusy = true
+                editDialogError = null
                 scope.launch {
-                    runSuspendCatching { scrapedRepo.updateLibrary(editing.id, name, rootPath, editing.scanDepth) }
-                    libraries = runSuspendCatching { scrapedRepo.listLibraries() }.getOrDefault(libraries)
+                    val updated = runSuspendCatching {
+                        scrapedRepo.updateLibrary(editing.id, name, rootPath, editing.scanDepth)
+                    }
+                    updated.onSuccess {
+                        runSuspendCatching { scrapedRepo.listLibraries() }
+                            .onSuccess { loaded ->
+                                libraries = loaded
+                                librariesError = null
+                            }
+                            .onFailure { error ->
+                                librariesError = "媒体库列表刷新失败：${error.message ?: "请稍后重试"}"
+                            }
+                        editDialogBusy = false
+                        showEditDialog = false
+                    }.onFailure { error ->
+                        editDialogBusy = false
+                        editDialogError = "保存失败：${error.message ?: "未知错误"}"
+                    }
                 }
-                showEditDialog = false
             },
-            onDismiss = { showEditDialog = false },
+            onDismiss = { if (!editDialogBusy) { showEditDialog = false; editDialogError = null } },
         )
     }
 
@@ -518,10 +620,27 @@ actual fun AnimeScreen(
                             scrapedRepo.listShows(delId, settings.posterWallSortBy)
                         }.getOrDefault(emptyList())
                         showsInLib.forEach { cache.clearShow(it.cacheKey) }
-                        runSuspendCatching { scrapedRepo.deleteLibrary(delId) }
+                        val deleted = runSuspendCatching { scrapedRepo.deleteLibrary(delId) }
+                        if (deleted.isFailure) {
+                            librariesError = "删除媒体库失败：${deleted.exceptionOrNull()?.message ?: "请稍后重试"}"
+                            return@launch
+                        }
                         mediaSourceCache.invalidate(delId)
-                        libraries = runSuspendCatching { scrapedRepo.listLibraries() }.getOrDefault(libraries)
-                        selectedLibraryId = libraries.firstOrNull()?.id
+                        // 删除已成功: 先从本地立即移除已删库并改选剩余库, 避免回读失败时仍绑定已删库。
+                        val remaining = libraries.filterNot { it.id == delId }
+                        libraries = remaining
+                        selectedLibraryId = selectedLibraryId
+                            ?.takeIf { id -> id != delId && remaining.any { it.id == id } }
+                            ?: remaining.firstOrNull()?.id
+                        runSuspendCatching { scrapedRepo.listLibraries() }
+                            .onSuccess { loaded ->
+                                libraries = loaded
+                                librariesError = null
+                                selectedLibraryId = loaded.firstOrNull()?.id
+                            }
+                            .onFailure { error ->
+                                librariesError = "媒体库列表刷新失败：${error.message ?: "请稍后重试"}"
+                            }
                     }
                     showDeleteConfirm = false
                 }) { Text("删除") }
@@ -550,6 +669,10 @@ private fun PosterWallListContent(
     showHidden: Boolean,
     onToggleHidden: () -> Unit,
     loading: Boolean,
+    librariesError: String?,
+    listError: String?,
+    onRetryLibraries: () -> Unit,
+    onRetryList: () -> Unit,
     isScanning: Boolean,
     scanStatus: String,
     settings: SettingsState,
@@ -664,6 +787,19 @@ private fun PosterWallListContent(
                 loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
+                librariesError != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            librariesError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Button(
+                            onClick = onRetryLibraries,
+                            modifier = Modifier.padding(top = 16.dp),
+                        ) { Text("重试") }
+                    }
+                }
                 libraries.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("还没有刮削库", style = MaterialTheme.typography.titleMedium)
@@ -681,7 +817,52 @@ private fun PosterWallListContent(
                 }
                 else -> {
                     val lib = selectedLibrary
+                    // 扫描终态(完成/部分完成/失败/超时/停止)保留为可关闭结果条, 不再只在扫描中可见。
+                    var dismissedScanStatus by remember(scanStatus, isScanning) { mutableStateOf(false) }
                     Column(Modifier.fillMaxSize()) {
+                        if (!isScanning && scanStatus.isNotBlank() && !dismissedScanStatus) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = scanStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (scanStatus.contains("失败") || scanStatus.contains("超时") ||
+                                        scanStatus.contains("部分完成") || scanStatus.contains("无法创建")
+                                    ) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (canScan) {
+                                    TextButton(onClick = onIncrementalScan) { Text("重试") }
+                                }
+                                IconButton(onClick = { dismissedScanStatus = true }) {
+                                    Icon(Icons.Filled.Clear, contentDescription = "关闭扫描结果")
+                                }
+                            }
+                        }
+                        listError?.let { message ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onRetryList) { Text("重试") }
+                            }
+                        }
                         if (isScanning) {
                             Box(
                                 modifier = Modifier
@@ -730,7 +911,7 @@ private fun PosterWallListContent(
                                 onStop = onStopBatchScrape,
                             )
                         }
-                        if (!isSearching && shows.isEmpty() && hiddenShows.isEmpty()) {
+                        if (!isSearching && listError == null && shows.isEmpty() && hiddenShows.isEmpty()) {
                             Box(
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
                                 contentAlignment = Alignment.Center,

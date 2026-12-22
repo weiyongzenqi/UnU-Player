@@ -1,6 +1,12 @@
 package io.github.weiyongzenqi.unuplayer.core.player
 
 /**
+ * 播放器运行期一次性提示（不进入播放状态机，仅供 UI 短暂展示）。
+ * [id] 单调递增，UI 用其判断是否新提示（相同文本重复出现也能再次弹出）。
+ */
+data class PlayerNotice(val id: Long, val message: String)
+
+/**
  * 播放状态。由 PlayerEngine 通过 StateFlow 暴露, UI 订阅。
  *
  * 当前播放位置(positionMs)不在本类内——它由 time-pos 高频更新(~每帧),

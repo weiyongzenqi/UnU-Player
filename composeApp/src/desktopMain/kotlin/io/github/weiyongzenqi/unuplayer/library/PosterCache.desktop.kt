@@ -123,6 +123,46 @@ class PosterCache internal constructor(
         }
     }
 
+    /**
+     * 按范围统计缓存占用（与 Android 侧同语义）：在线刮削的目录名带 `online-scrape_` 前缀。
+     */
+    suspend fun sizeBytes(scope: PosterCacheScope): Long = withContext(Dispatchers.IO) {
+        maintenanceMutex.withLock {
+            cleanupOrphanPartsLocked()
+            cacheFilesLocked()
+                .filter { scope == PosterCacheScope.ALL || scopeMatches(scope, it) }
+                .sumOf { it.length() }
+        }
+    }
+
+    /** 只清指定范围；提升 generation 使在途下载的发布被丢弃。 */
+    suspend fun clear(scope: PosterCacheScope) = withContext(Dispatchers.IO) {
+        if (scope == PosterCacheScope.ALL) return@withContext clear()
+        maintenanceMutex.withLock {
+            cleanupOrphanPartsLocked()
+            // 只让命中范围的在途下载失效，不动 globalGeneration（见 Android 侧同款注释）。
+            rootFile.listFiles()?.forEach { child ->
+                if (scopeMatches(scope, child)) child.deleteRecursively()
+            }
+            showGenerations.keys.filter { scopeMatches(scope, it) }.forEach { key ->
+                showGenerations.getOrPut(key) { ShowGenerationState() }.generation++
+            }
+            lastTrimAt = 0L
+        }
+    }
+
+    /** 目录看自身名字前缀，文件看相对 root 的顶层段。 */
+    private fun scopeMatches(scope: PosterCacheScope, file: File): Boolean {
+        val top = runCatching { file.relativeTo(rootFile).path.replace('\\', '/').substringBefore('/') }
+            .getOrDefault(file.name)
+        return scopeMatches(scope, top)
+    }
+
+    private fun scopeMatches(scope: PosterCacheScope, relative: String): Boolean {
+        val online = relative.trimStart('/').substringBefore('/').startsWith(ONLINE_SCRAPE_DIR_PREFIX)
+        return if (scope == PosterCacheScope.ONLINE_SCRAPE) online else !online
+    }
+
     suspend fun clearShow(showKey: String) = withContext(Dispatchers.IO) {
         val showSegment = safeSegment(showKey)
         maintenanceMutex.withLock {

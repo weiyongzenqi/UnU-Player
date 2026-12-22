@@ -64,6 +64,9 @@ import io.github.weiyongzenqi.unuplayer.ui.theme.UnUTheme
  * 设置持久化统一写入应用数据目录，日志写入用户选择的本地目录。
  */
 fun main() {
+    // 必须先于任何 JNA 使用点: 单实例互斥量走 Kernel32, 会把 jnidispatch 解到未设置的
+    // %TEMP%(C 盘)。这里只预设属性与目录, 旧文件清理仍留到取得互斥量之后。
+    DesktopAppDirectories.presetNativeTempDirectories()
     val appMutex = WindowsAppMutex.acquire() ?: run {
         // acquire() 返回 null 仅代表已有实例在运行(非 Windows 返回无句柄实例, 创建失败直接抛错)。
         // 静默 return 会让用户双击后"没反应", 故退出前同步弹一次模态提示。

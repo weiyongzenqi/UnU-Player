@@ -14,6 +14,7 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 /**
  * CR-064 竞态验证: 桌面 PlaybackRecordRepositoryImpl 用 Mutex 串行化写操作 + playback.sq 的
@@ -304,6 +305,126 @@ class PlaybackRecordRepositoryRaceTest {
             assertEquals(10L, progress.sync_version, "三元组行必须在自身版本 9 基础上递增")
             assertEquals(mediaKeyB, progress.media_key)
             assertEquals(12_000L, progress.position_ms)
+        }
+    }
+
+    // === 高频进度写与同步版本的关系 ===
+    // 契约: updatePosition/finishPlayback **不得**推进 sync_version。合并时版本优先、平手才比
+    // last_played_at; 若每 10 秒写一次就 +1, 版本会变成"观看次数", 同一集看得久的设备永远压过
+    // 另一台更晚的短会话, 其高版本记录还会压过别处后发的删除墓碑(已删记录跨设备复活)。
+    // 版本只在会话入口(upsertEntry)与元数据写入推进; 进度写不动版本,
+    // **同版本内**进度先后由 last_played_at 决定, 跨版本仍由版本决定。
+
+    @Test
+    fun `进度写与退出写不推进主行和三元组版本`() = runBlocking {
+        withRepo { repo, mediaKey ->
+            repo.upsertEntry(
+                buildRecord(
+                    mediaKey,
+                    positionMs = 1_000,
+                    lastPlayedAt = 1_000,
+                    tmdbId = 42L,
+                    seasonNumber = 1L,
+                    episodeNumber = 3L,
+                ),
+            )
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).sync_version)
+
+            // 节流写: 位置前进, 版本保持不变(主行与三元组行都是)
+            repo.updatePosition(mediaKey, positionMs = 30_000, watchProgress = 0.3, lastPlayedAt = 2_000)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).sync_version)
+            assertEquals(1L, assertNotNull(repo.getEpisodeProgressByTriple(42L, 1L, 3L)).sync_version)
+            assertEquals(30_000L, assertNotNull(repo.getByMediaKey(mediaKey)).position_ms)
+
+            // 守卫拒绝(时间戳不新于行内值): 位置与版本都不动
+            repo.updatePosition(mediaKey, positionMs = 10_000, watchProgress = 0.1, lastPlayedAt = 1_500)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).sync_version)
+            assertEquals(30_000L, assertNotNull(repo.getByMediaKey(mediaKey)).position_ms)
+
+            // 退出写: 落完成态, 版本仍不动
+            repo.finishPlayback(mediaKey, 55_000, 100_000, 0.55, isCompleted = 1, lastPlayedAt = 3_000)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).sync_version)
+            assertEquals(1L, assertNotNull(repo.getEpisodeProgressByTriple(42L, 1L, 3L)).sync_version)
+            assertEquals(55_000L, assertNotNull(repo.getByMediaKey(mediaKey)).position_ms)
+
+            // 退出写守卫(已有进度时 position=0 视为秒退): 拒绝且不动版本
+            repo.finishPlayback(mediaKey, 0, 100_000, 0.0, isCompleted = 0, lastPlayedAt = 4_000)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).sync_version)
+            assertEquals(55_000L, assertNotNull(repo.getByMediaKey(mediaKey)).position_ms)
+        }
+    }
+
+    @Test
+    fun `已完成不被重看入口和半截退出清除`() = runBlocking {
+        withRepo { repo, mediaKey ->
+            val completedEntry = buildRecord(
+                mediaKey,
+                positionMs = 95_000,
+                lastPlayedAt = 1_000,
+                tmdbId = 9L,
+                seasonNumber = 1L,
+                episodeNumber = 2L,
+            ).copy(is_completed = 1)
+            repo.upsertEntry(completedEntry)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).is_completed)
+            assertEquals(1L, assertNotNull(repo.getEpisodeProgressByTriple(9L, 1L, 2L)).is_completed)
+
+            // 重看入口: PlayerScreen 固定传 completed=0 且位置归零。完成态必须保持单调。
+            repo.upsertEntry(
+                buildRecord(
+                    mediaKey,
+                    positionMs = 0,
+                    lastPlayedAt = 2_000,
+                    tmdbId = 9L,
+                    seasonNumber = 1L,
+                    episodeNumber = 2L,
+                ),
+            )
+            val afterEntry = assertNotNull(repo.getByMediaKey(mediaKey))
+            assertEquals(1L, afterEntry.is_completed, "入口写 completed=0 不能清掉已完成")
+            assertEquals(0L, afterEntry.position_ms, "重看入口仍应从 0 开始")
+            assertEquals(1L, assertNotNull(repo.getEpisodeProgressByTriple(9L, 1L, 2L)).is_completed)
+
+            // 重看半截退出: finishPlayback 传 completed=0 也不能清掉完成态。
+            repo.finishPlayback(mediaKey, 30_000, 100_000, 0.3, isCompleted = 0, lastPlayedAt = 3_000)
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).is_completed, "半截退出不能清掉已完成")
+            assertEquals(30_000L, assertNotNull(repo.getByMediaKey(mediaKey)).position_ms)
+            assertEquals(1L, assertNotNull(repo.getEpisodeProgressByTriple(9L, 1L, 2L)).is_completed)
+
+            // 通用 upsert 也不得回退完成态。
+            repo.upsert(
+                buildRecord(mediaKey, positionMs = 10_000, lastPlayedAt = 4_000).copy(is_completed = 0),
+            )
+            assertEquals(1L, assertNotNull(repo.getByMediaKey(mediaKey)).is_completed)
+        }
+    }
+
+    @Test
+    fun `readSyncSnapshot 一次取齐记录 进度 epoch 与两张墓碑`() = runBlocking {
+        withRepo { repo, mediaKey ->
+            repo.upsertEntry(
+                buildRecord(
+                    mediaKey,
+                    positionMs = 5_000,
+                    lastPlayedAt = 1_000,
+                    tmdbId = 7L,
+                    seasonNumber = 2L,
+                    episodeNumber = 4L,
+                ),
+            )
+            repo.deleteByKey(mediaKey)
+
+            val snapshot = repo.readSyncSnapshot()
+
+            assertTrue(snapshot.records.isEmpty(), "删除后不应再有活动记录")
+            assertTrue(snapshot.episodeProgress.isEmpty(), "删除应级联清空三元组进度")
+            assertEquals(
+                mediaKey,
+                assertNotNull(snapshot.recordDeletions.singleOrNull()).mediaKey,
+                "主行墓碑必须出现在同一快照里",
+            )
+            assertEquals(7L, assertNotNull(snapshot.progressDeletions.singleOrNull()).tmdbId)
+            assertEquals(repo.getPlaybackHistoryEpoch(), snapshot.historyEpoch)
         }
     }
 

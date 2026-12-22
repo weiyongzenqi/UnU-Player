@@ -51,8 +51,17 @@ internal class MpvLifecycleState {
         callbacksEnabled = false
     }
 
+    /**
+     * 进入失败清理。
+     *
+     * READY 也允许进入：`init` 在 READY 发布之后还有补发尺寸、销毁旧 Surface 的收尾步骤，
+     * 这些步骤抛异常时必须走同一个失败清理入口。若在此 check 失败，异常会抢在 `destroy()`
+     * 之前抛出，把 native 实例泄漏在 READY 状态，之后连重试 `beginInitialization()` 都会失败。
+     */
     fun beginFailedCleanup() {
-        check(phase == Phase.INITIALIZING || phase == Phase.IDLE) { "mpv 不能重复进入失败清理" }
+        check(phase == Phase.INITIALIZING || phase == Phase.IDLE || phase == Phase.READY) {
+            "mpv 不能重复进入失败清理"
+        }
         phase = Phase.FAILED_CLEANUP
         callbacksEnabled = false
     }

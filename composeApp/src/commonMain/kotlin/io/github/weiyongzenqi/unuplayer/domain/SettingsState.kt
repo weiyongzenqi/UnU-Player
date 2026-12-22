@@ -20,6 +20,9 @@ import io.github.weiyongzenqi.unuplayer.bangumi.resolveBangumiEndpoints
  * 是弹幕/评论/元数据模块的上游总闸(见 DESIGN.md §11.7)。
  */
 
+/** 番剧识别关闭时统一提示文案：纯播放器模式，不发起任何番剧在线请求。 */
+const val RECOGNIZE_ANIME_DISABLED_MESSAGE = "番剧识别已关闭，请先在设置中开启"
+
 /** 默认音轨/字幕匹配正则(自动选轨)。空 pattern = 不自动选; 匹配轨道的 title+lang。 */
 internal const val DEFAULT_AUDIO_TRACK_PATTERN = "ja-Jpan-JP|Japanese|日本語|日语|日文|\\bja\\b|\\bjpn\\b"
 internal const val DEFAULT_SUBTITLE_TRACK_PATTERN =
@@ -68,6 +71,11 @@ data class BangumiDataSourceSettings(
 data class SettingsState(
     // === 番剧识别 ===
     val recognizeAnime: Boolean = true,
+    val gatewayPreferredIps: String = "",
+    val gatewayIpv6Enabled: Boolean = false,
+    /** 自定义网关基础地址（HTTPS origin + 可选路径前缀）；空串=内置网关。需重启生效。 */
+    val gatewayBaseUrl: String = "",
+    val gatewayApiKey: String = "",
     val bangumiDataSource: BangumiDataSourceSettings = BangumiDataSourceSettings(),
 
     // === 在线刮削(无锚点/缺元数据番剧补全, 见 .claude/plans/online-scraping-2026-08-06.md) ===
@@ -178,11 +186,8 @@ data class SettingsState(
     val danmakuStrokeWidth: Float = 2.0f,        // 弹幕描边宽度 px; 0=无描边
     val danmakuTimeOffsetSec: Double = 0.0,      // 弹幕时间偏移秒; 正=推迟(比画面晚出现), 负=提前
 
-    // === 番剧识别(预留, 后端 P2 未实现; 仅保存设置不消费) ===
-    val bgmIdQuickMatch: Boolean = true,
-    val bgmIdMatchPattern: String = "bgm(id)?[=-](\\d+)",
+    // === 弹幕匹配 tmdbId 路径正则(仅 TMDB_PATH 匹配启用时有效；被匹配优先级开关控制) ===
     val tmdbIdMatchPattern: String = "tmdb(id)?[=-](\\d+)",
-    val episodeOffsetEnabled: Boolean = false,
 
     // === WebDAV 搜索 ===
     val webdavEnableSearch: Boolean = true,
@@ -221,7 +226,10 @@ data class SettingsState(
     // 首次启动强制阅读 3 秒并同意后置 true, 之后不再弹出。默认 false(首次启动必弹)。
     // 闸门: App() 仅在 SettingsLoadState.Loaded 后据此判断, 避免回访用户看到声明一闪。
     val disclaimerAccepted: Boolean = false,
-)
+) {
+    /** 两个密钥字段不得随整体插值进入日志/异常/崩溃报告。 */
+    override fun toString(): String = "SettingsState(logicalFields=${hashCode()})"
+}
 
 fun SettingsState.bangumiEndpoints(): BangumiEndpointConfig {
     val safe = bangumiDataSource.normalizedForUse()
@@ -248,7 +256,7 @@ fun BangumiDataSourceSettings.normalizedForUse(): BangumiDataSourceSettings {
         )
     }.getOrNull()
     return if (endpoints == null || thirdPartyDisclaimerAcceptedFor != endpoints.identity) {
-        copy(preset = BangumiSourcePreset.OFFICIAL)
+        copy(preset = BangumiSourcePreset.GATEWAY)
     } else {
         this
     }
@@ -300,4 +308,10 @@ interface SettingsRepository {
      * init-only 决策（如 PlayerEngine 的 hdrMode），否则会按默认 AUTO 初始化且无法撤回。
      */
     suspend fun awaitLoaded()
+
+    /**
+     * 在仓库持有的应用级作用域提交写入（不随设置页离开组合而取消）。
+     * 用于防抖文本设置在离页/失焦时的最后一次提交；测试替身可保留默认空实现。
+     */
+    fun updateInBackground(transform: (SettingsState) -> SettingsState) {}
 }

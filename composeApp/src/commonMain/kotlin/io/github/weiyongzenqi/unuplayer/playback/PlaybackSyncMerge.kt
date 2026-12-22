@@ -59,6 +59,9 @@ internal fun mergePlaybackRecordDimensions(
     val progress = if (progressWins) candidate else current
     val danmaku = if (danmakuWins) candidate else current
     return progress.copy(
+        // 完成态单调合并: 任一侧已看完就是已完成, 不随版本/时间选择被另一侧的 0 覆盖。
+        // 重看、旧快照或另一台设备的半截会话都不能把"已看完"抹掉; 清除完成态只能删除记录。
+        is_completed = maxOf(current.is_completed, candidate.is_completed),
         danmaku_episode_id = danmaku.danmaku_episode_id,
         danmaku_anime_id = danmaku.danmaku_anime_id,
         danmaku_anime_title = danmaku.danmaku_anime_title,
@@ -72,12 +75,16 @@ internal fun mergePlaybackRecordDimensions(
 internal fun mergeEpisodeProgress(
     current: EpisodeProgress?,
     candidate: EpisodeProgress,
-): EpisodeProgress = when {
-    current == null -> candidate
-    candidate.sync_version > current.sync_version -> candidate
-    candidate.sync_version < current.sync_version -> current
-    candidate.last_played_at > current.last_played_at -> candidate
-    else -> current
+): EpisodeProgress {
+    if (current == null) return candidate
+    val winner = when {
+        candidate.sync_version > current.sync_version -> candidate
+        candidate.sync_version < current.sync_version -> current
+        candidate.last_played_at > current.last_played_at -> candidate
+        else -> current
+    }
+    // 与主行同口径: 三元组完成态同样单调, 不被更低完成值的重看会话覆盖。
+    return winner.copy(is_completed = maxOf(current.is_completed, candidate.is_completed))
 }
 
 internal fun newerRecordDeletion(

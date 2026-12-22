@@ -286,7 +286,12 @@ interface ScrapedLibraryRepository {
     // === 统计/维护 ===
     suspend fun countShows(libraryId: Long): Int
     suspend fun countEpisodes(libraryId: Long): Int
-    suspend fun checkpointTruncate()
+
+    /**
+     * WAL 截断。返回是否真的截断成功（`busy=0` 且无异常）；用户点"优化数据库"时需要这个
+     * 结果来避免把"库被占用、什么都没做"报成成功。
+     */
+    suspend fun checkpointTruncate(): Boolean
 
     // === 媒体库导出/导入 ===
     /** 导出: 整库在线 meta(season_number >= 0 业务行)。 */

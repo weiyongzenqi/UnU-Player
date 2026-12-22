@@ -39,43 +39,48 @@ actual fun LogSettingsSlot(repository: SettingsRepository) {
     val state by repository.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var enableError by remember { mutableStateOf<String?>(null) }
 
     fun chooseDirectory() {
         val configuredDirectory = state.logDirUri
-        val initialDirectory = configuredDirectory
-            ?.takeIf { it.isNotBlank() }
-            ?.let(::File)
-            ?.takeIf { it.isDirectory }
-            ?: runCatching {
-                Files.createDirectories(DesktopAppDirectories.logsDirectory).toFile()
-            }.getOrElse {
-                DesktopAppDirectories.logsDirectory.toFile()
+        scope.launch {
+            val initialDirectory = withContext(Dispatchers.IO) {
+                configuredDirectory
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::File)
+                    ?.takeIf { it.isDirectory }
+                    ?: runCatching {
+                        Files.createDirectories(DesktopAppDirectories.logsDirectory).toFile()
+                    }.getOrElse {
+                        DesktopAppDirectories.logsDirectory.toFile()
+                    }
             }
-
-        // Compose Desktop 回调通常在 EDT，但不依赖这一实现细节；始终安全调度到 Swing EDT。
-        SwingUtilities.invokeLater {
-            val chooser = JFileChooser(initialDirectory).apply {
-                dialogTitle = "选择日志输出目录"
-                fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-                isAcceptAllFileFilterUsed = false
-            }
-            if (chooser.showOpenDialog(null) != JFileChooser.APPROVE_OPTION) {
-                return@invokeLater // 用户取消，不改设置
-            }
-            val selected = chooser.selectedFile ?: return@invokeLater
-            scope.launch {
-                val validation = withContext(Dispatchers.IO) { validateLogDirectory(selected) }
-                validation
-                    .onSuccess { normalizedPath ->
-                        runSuspendCatching {
-                            repository.update { it.copy(logDirUri = normalizedPath) }
-                        }.onFailure {
-                            errorMessage = "保存日志目录失败：${it.message ?: it.javaClass.simpleName}"
+            // Compose Desktop 回调通常在 EDT，但不依赖这一实现细节；始终安全调度到 Swing EDT。
+            SwingUtilities.invokeLater {
+                val chooser = JFileChooser(initialDirectory).apply {
+                    dialogTitle = "选择日志输出目录"
+                    fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+                    isAcceptAllFileFilterUsed = false
+                }
+                if (chooser.showOpenDialog(null) != JFileChooser.APPROVE_OPTION) {
+                    return@invokeLater // 用户取消，不改设置
+                }
+                val selected = chooser.selectedFile ?: return@invokeLater
+                scope.launch {
+                    val validation = withContext(Dispatchers.IO) { validateLogDirectory(selected) }
+                    validation
+                        .onSuccess { normalizedPath ->
+                            runSuspendCatching {
+                                repository.update { it.copy(logDirUri = normalizedPath) }
+                            }.onFailure {
+                                errorMessage = "保存日志目录失败：${it.message ?: it.javaClass.simpleName}"
+                            }
+                            enableError = null
                         }
-                    }
-                    .onFailure {
-                        errorMessage = it.message ?: "所选日志目录不可用"
-                    }
+                        .onFailure {
+                            errorMessage = it.message ?: "所选日志目录不可用"
+                        }
+                }
             }
         }
     }
@@ -83,14 +88,36 @@ actual fun LogSettingsSlot(repository: SettingsRepository) {
     // 开关
     SwitchRow(
         title = "启用日志",
-        subtitle = "默认关闭。开启后把播放日志输出到选定目录(便于排查问题)",
+        subtitle = "默认关闭。开启前需先选择可写输出目录；开启后把播放日志输出到该目录(便于排查问题)",
         checked = state.enableLogs,
         onCheckedChange = { value ->
-            scope.launch { repository.update { it.copy(enableLogs = value) } }
+            val blockedMessage = logEnableGateMessage(value, state.logDirUri)
+            if (blockedMessage != null) {
+                enableError = blockedMessage
+            } else {
+                if (!value) enableError = null
+                scope.launch { repository.update { it.copy(enableLogs = value) } }
+            }
         },
     )
+    enableError?.let { message ->
+        Text(
+            message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+    }
 
     if (state.enableLogs) {
+        logMissingDirectoryWarning(state.logDirUri)?.let { message ->
+            Text(
+                message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
         // 内核日志级别(mpv)
         SubsectionTitle("内核日志级别(mpv)")
         val levelOptions = listOf(
@@ -129,27 +156,27 @@ actual fun LogSettingsSlot(repository: SettingsRepository) {
                 },
             )
         }
+    }
 
-        // 输出目录
-        SubsectionTitle("输出目录")
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-            val directoryDisplay = state.logDirUri ?: "未选择"
-            Text(
-                "当前: $directoryDisplay",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            Button(onClick = ::chooseDirectory) {
-                Text("选择目录")
-            }
-            Text(
-                "日志文件: unu-app-YYYY-MM-DD.txt(程序日志) + unu-mpv-YYYY-MM-DD.txt(内核日志), 按日期追加写入",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                modifier = Modifier.padding(top = 8.dp),
-            )
+    // 输出目录不随开关隐藏：默认关闭且未选目录时，必须先能从这里选择目录才能满足开启门禁。
+    SubsectionTitle("输出目录")
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        val directoryDisplay = state.logDirUri ?: "未选择"
+        Text(
+            "当前: $directoryDisplay",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        Button(onClick = ::chooseDirectory) {
+            Text("选择目录")
         }
+        Text(
+            "日志文件: unu-app-YYYY-MM-DD.txt(程序日志) + unu-mpv-YYYY-MM-DD.txt(内核日志), 按日期追加写入",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 
     errorMessage?.let { message ->

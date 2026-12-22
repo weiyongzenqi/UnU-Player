@@ -29,11 +29,16 @@ import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.media.DesktopSubtitleTempStorage
 import io.github.weiyongzenqi.unuplayer.domain.FileFormatUtil
 import io.github.weiyongzenqi.unuplayer.library.PosterCache
+import io.github.weiyongzenqi.unuplayer.library.PosterCacheScope
+import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepository
 import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 
 /** Windows 存储清理：只管理应用明确拥有的海报、日志和过期字幕临时文件。 */
 @Composable
-actual fun StorageSectionSlot(appLogger: AppLogger?) {
+actual fun StorageSectionSlot(
+    appLogger: AppLogger?,
+    scrapedRepo: ScrapedLibraryRepository?,
+) {
     val scope = rememberCoroutineScope()
     val subtitleStorage = remember { DesktopSubtitleTempStorage() }
     var items by remember { mutableStateOf<List<DesktopCacheEntry>>(emptyList()) }
@@ -47,9 +52,15 @@ actual fun StorageSectionSlot(appLogger: AppLogger?) {
         listOf(
             DesktopCacheEntry(
                 kind = DesktopCacheKind.POSTERS,
-                name = "海报图片缓存",
-                detail = "海报、背景和剧集缩略图",
-                size = PosterCache.get().sizeBytes(),
+                name = "番剧海报与集照",
+                detail = "NFO 海报、季海报与剧照、集照缩略图",
+                size = PosterCache.get().sizeBytes(PosterCacheScope.POSTERS),
+            ),
+            DesktopCacheEntry(
+                kind = DesktopCacheKind.ONLINE_SCRAPE,
+                name = "在线刮削图片",
+                detail = "刮削时下载的背景、季海报与剧集剧照",
+                size = PosterCache.get().sizeBytes(PosterCacheScope.ONLINE_SCRAPE),
             ),
             DesktopCacheEntry(
                 kind = DesktopCacheKind.LOGS,
@@ -83,7 +94,8 @@ actual fun StorageSectionSlot(appLogger: AppLogger?) {
             val result = runSuspendCatching {
                 withContext(Dispatchers.IO) {
                     when (entry.kind) {
-                        DesktopCacheKind.POSTERS -> PosterCache.get().clear()
+                        DesktopCacheKind.POSTERS -> PosterCache.get().clear(PosterCacheScope.POSTERS)
+                        DesktopCacheKind.ONLINE_SCRAPE -> PosterCache.get().clear(PosterCacheScope.ONLINE_SCRAPE)
                         DesktopCacheKind.LOGS -> appLogger?.clearLogs()
                         DesktopCacheKind.STALE_SUBTITLES -> subtitleStorage.clearStaleSessions()
                     }
@@ -110,7 +122,7 @@ actual fun StorageSectionSlot(appLogger: AppLogger?) {
             val failures = withContext(Dispatchers.IO) {
                 collectDesktopCleanupFailures(
                     buildList {
-                        add(DesktopCleanupAction("海报图片缓存") { PosterCache.get().clear() })
+                        add(DesktopCleanupAction("海报图片缓存") { PosterCache.get().clear(PosterCacheScope.ALL) })
                         if (appLogger != null) {
                             add(DesktopCleanupAction("日志文件") { appLogger.clearLogs() })
                         }
@@ -226,6 +238,7 @@ internal suspend fun collectDesktopCleanupFailures(
 
 private enum class DesktopCacheKind {
     POSTERS,
+    ONLINE_SCRAPE,
     LOGS,
     STALE_SUBTITLES,
 }

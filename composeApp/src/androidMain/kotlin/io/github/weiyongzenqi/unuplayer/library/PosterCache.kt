@@ -149,6 +149,60 @@ class PosterCache internal constructor(
     }
 
     /**
+     * 按范围统计缓存占用。设置页要把「番剧海报与集照」和「在线刮削图片」分开显示。
+     * 在线刮削的目录名是 onlineScrapeCacheKey 经 safeSegment 后的结果（`/` 被替换成 `_`），
+     * 因此表现为顶层的 `online-scrape_` 前缀目录，而不是嵌套子目录。
+     */
+    suspend fun sizeBytes(scope: PosterCacheScope): Long = withContext(Dispatchers.IO) {
+        maintenanceMutex.withLock {
+            cleanupOrphanPartsLocked()
+            cacheFilesLocked()
+                .filter { scope == PosterCacheScope.ALL || scopeMatches(scope, relativePathOf(it)) }
+                .sumOf { fileSize(it) }
+        }
+    }
+
+    /**
+     * 只清指定范围。提升 generation 让在途下载的发布被丢弃，避免清理后又被旧任务写回；
+     * 全量清理直接委托 [clear]。
+     */
+    suspend fun clear(scope: PosterCacheScope) = withContext(Dispatchers.IO) {
+        if (scope == PosterCacheScope.ALL) return@withContext clear()
+        maintenanceMutex.withLock {
+            cleanupOrphanPartsLocked()
+            // 只让命中范围的在途下载失效：走 showGenerations 的逐 key 版本，
+            // 不动 globalGeneration，避免清在线刮削图时把正在下载的番剧海报一起丢掉。
+            // 顶层条目逐个判定：命中范围的目录整棵删掉，根目录下的散落文件按文件名判定。
+            runCatching {
+                rootFile.listFiles()?.forEach { child ->
+                    if (scopeMatches(scope, child.name)) {
+                        if (child.isDirectory) {
+                            deleteTreeLocked(child.toPath().toAbsolutePath().normalize(), keepRoot = false)
+                        } else {
+                            runCatching { child.delete() }
+                        }
+                    }
+                }
+            }
+            showGenerations.keys.filter { scopeMatches(scope, it) }.forEach { key ->
+                showGenerations.getOrPut(key) { ShowGenerationState() }.generation++
+            }
+            lastTrimAt = 0L
+        }
+    }
+
+    /** 相对 root 的路径(统一 / 分隔), 用于范围判定。 */
+    private fun relativePathOf(path: Path): String =
+        runCatching { rootPath.relativize(path.toAbsolutePath().normalize()).toString().replace('\\', '/') }
+            .getOrDefault("")
+
+    private fun scopeMatches(scope: PosterCacheScope, relative: String): Boolean {
+        val top = relative.trimStart('/').substringBefore('/')
+        val online = top.startsWith(ONLINE_SCRAPE_DIR_PREFIX)
+        return if (scope == PosterCacheScope.ONLINE_SCRAPE) online else !online
+    }
+
+    /**
      * 集照本地生成文件路径: <rootFile>/<showKey>/ep<episodeId>.jpg。
      * 目录自动创建(经 [ensureSafeShowDirectory], 含越界/符号链接校验); 文件在 showKey 目录内,
      * [clearShow] 自动删除。调用方([AndroidEpisodeThumbGenerator])负责写 JPEG。

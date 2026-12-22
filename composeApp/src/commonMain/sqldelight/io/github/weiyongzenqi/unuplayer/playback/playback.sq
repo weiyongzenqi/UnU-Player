@@ -132,7 +132,8 @@ SET source_kind = :source_kind,
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 完成态单调: 已看完不可被后续的未完成写入(例如重看入口传 0)清掉。
+    is_completed = MAX(is_completed, :is_completed),
     tmdb_id = COALESCE(:tmdb_id, tmdb_id),
     season_number = COALESCE(:season_number, season_number),
     episode_number = COALESCE(:episode_number, episode_number),
@@ -195,7 +196,8 @@ SET source_kind = :source_kind,
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 入口固定传 completed=0 表示"本次从头开始播", 但已完成标记是单调的: 不能把已看完清成未完成。
+    is_completed = MAX(is_completed, :is_completed),
     tmdb_id = COALESCE(:tmdb_id, tmdb_id),
     season_number = COALESCE(:season_number, season_number),
     episode_number = COALESCE(:episode_number, episode_number),
@@ -228,6 +230,11 @@ INSERT OR IGNORE INTO PlaybackRecord(
     ) + 1
 );
 
+-- 高频进度写**故意不推进** sync_version: 合并时版本优先、平手才比 last_played_at,
+-- 若每 10 秒写一次就 +1, 版本会变成"观看次数"而不是"因果顺序"——同一集看得久的设备
+-- 会永远压过另一台更晚的短会话, 且其高版本记录能压过别的设备后发的删除墓碑(复活)。
+-- 版本只在会话入口(upsertEntry)与元数据写入时推进; 进度写不推进版本,
+-- **同版本内**的进度先后由 last_played_at 决定, 跨版本仍由版本决定(重新进过播放器的设备版本更高)。
 updatePosition:
 UPDATE PlaybackRecord
 SET position_ms = :position_ms, watch_progress = :watch_progress, last_played_at = :last_played_at
@@ -254,7 +261,8 @@ UPDATE PlaybackRecord
 SET position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 退出只可把未完成升级为完成; 已完成的记录掉出阈值(重看半截退出)也不清除完成态。
+    is_completed = MAX(is_completed, :is_completed),
     last_played_at = :last_played_at
 WHERE media_key = :media_key
   AND last_played_at < :last_played_at
@@ -277,7 +285,8 @@ SET media_key = :media_key,
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 完成态单调(同 PlaybackRecord): 不因重看或旧快照写回 0。
+    is_completed = MAX(is_completed, :is_completed),
     last_played_at = :last_played_at,
     sync_status = :sync_status,
     sync_version = :sync_version
@@ -293,7 +302,9 @@ INSERT OR IGNORE INTO EpisodeProgress(
     last_played_at, sync_status, sync_version
 ) VALUES (
     :tmdb_id, :season_number, :episode_number, :media_key,
-    :position_ms, :duration_ms, :watch_progress, :is_completed,
+    :position_ms, :duration_ms, :watch_progress,
+    -- 进度行缺失时也继承主记录的完成态(完成只能随主记录删除清除)。
+    MAX(:is_completed, COALESCE((SELECT is_completed FROM PlaybackRecord WHERE media_key = :media_key), 0)),
     :last_played_at, :sync_status, :sync_version
 );
 
@@ -305,7 +316,8 @@ SET media_key = :media_key,
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 入口固定传 completed=0, 但已完成标记不可被重看入口清除。
+    is_completed = MAX(is_completed, :is_completed),
     last_played_at = :last_played_at,
     sync_status = :sync_status,
     sync_version = MAX(
@@ -329,7 +341,8 @@ INSERT OR IGNORE INTO EpisodeProgress(
     last_played_at, sync_status, sync_version
 ) VALUES (
     :tmdb_id, :season_number, :episode_number, :media_key,
-    :position_ms, :duration_ms, :watch_progress, :is_completed,
+    :position_ms, :duration_ms, :watch_progress,
+    MAX(:is_completed, COALESCE((SELECT is_completed FROM PlaybackRecord WHERE media_key = :media_key), 0)),
     :last_played_at, :sync_status,
     MAX(
         COALESCE((
@@ -360,6 +373,7 @@ SELECT * FROM EpisodeProgress
 WHERE tmdb_id || '-' || season_number || '-' || episode_number IN :triple_keys;
 
 -- 按 media_key 级联(节流/退出/删除), 无需三元组(EpisodeProgress.media_key 已关联)。
+-- 与主行同口径: 高频写不推进 sync_version, 先后顺序由 last_played_at 决定(理由见 updatePosition)。
 episodeProgressUpdatePosition:
 UPDATE EpisodeProgress
 SET position_ms = :position_ms, watch_progress = :watch_progress, last_played_at = :last_played_at
@@ -370,7 +384,7 @@ UPDATE EpisodeProgress
 SET position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    is_completed = MAX(is_completed, :is_completed),
     last_played_at = :last_played_at
 WHERE media_key = :media_key
   AND last_played_at < :last_played_at
@@ -412,7 +426,8 @@ SET source_kind = :source_kind,
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 完成态单调(同 PlaybackRecord): 强制同步写也不得用 0 清除已完成。
+    is_completed = MAX(is_completed, :is_completed),
     tmdb_id = COALESCE(:tmdb_id, tmdb_id),
     season_number = COALESCE(:season_number, season_number),
     episode_number = COALESCE(:episode_number, episode_number),
@@ -453,7 +468,8 @@ SET media_key = COALESCE(:media_key, media_key),
     position_ms = :position_ms,
     duration_ms = :duration_ms,
     watch_progress = :watch_progress,
-    is_completed = :is_completed,
+    -- 完成态单调(同 PlaybackRecord): 即使公开 force-write/合并接口传入 0 也不能清除已完成。
+    is_completed = MAX(is_completed, :is_completed),
     last_played_at = :last_played_at,
     sync_status = 0,
     sync_version = :sync_version
@@ -466,7 +482,8 @@ INSERT OR IGNORE INTO EpisodeProgress(
     last_played_at, sync_status, sync_version
 ) VALUES (
     :tmdb_id, :season_number, :episode_number, :media_key,
-    :position_ms, :duration_ms, :watch_progress, :is_completed,
+    :position_ms, :duration_ms, :watch_progress,
+    MAX(:is_completed, COALESCE((SELECT is_completed FROM PlaybackRecord WHERE media_key = :media_key), 0)),
     :last_played_at, 0, :sync_version
 );
 

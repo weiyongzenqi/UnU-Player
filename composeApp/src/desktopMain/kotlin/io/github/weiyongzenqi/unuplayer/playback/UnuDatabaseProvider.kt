@@ -1,6 +1,5 @@
 package io.github.weiyongzenqi.unuplayer.playback
 
-import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.driver.jdbc.JdbcDriver
 import app.cash.sqldelight.driver.jdbc.asJdbcDriver
 import org.sqlite.SQLiteConfig
@@ -60,18 +59,11 @@ object UnuDatabaseProvider {
     /** 正式用户数据库文件，不放入 tools 临时依赖目录。 */
     fun dbFile(): File = DesktopAppDirectories.databaseFile.toFile()
 
-    /** 将 WAL 内容并回主库并截断 WAL；driver 未初始化时 no-op。 */
-    fun checkpointTruncate() {
-        runCatching {
-            driver?.executeQuery(
-                null,
-                "PRAGMA wal_checkpoint(TRUNCATE)",
-                { QueryResult.Unit },
-                0,
-                null,
-            )
-        }
-    }
+    /**
+     * 将 WAL 内容并回主库并截断 WAL。返回是否真的截断成功：库被占用时 `wal_checkpoint`
+     * 只返回 busy=1 而不抛异常，只捕获异常会把"什么都没做"报成成功；driver 未初始化返回 false。
+     */
+    fun checkpointTruncate(): Boolean = driver?.let(::truncateWalCheckpoint) ?: false
 
     /**
      * SQLDelight 未从 migration 文件推导递增 schema version；桌面旧库也必须像 Android onOpen 一样
@@ -180,6 +172,32 @@ internal fun ensureCurrentDesktopSchema(dataSource: DataSource) {
                 )""".trimIndent(),
             )
             statement.execute("INSERT OR IGNORE INTO PlaybackSyncState(singleton_id, history_epoch) VALUES (1, 0)")
+            // 旧库补齐: 主记录已完成的剧集若缺少 EpisodeProgress 行, 按主记录回填(不复活已删除的 tombstone)。
+            if (tableExists("PlaybackRecord")) {
+                statement.execute(
+                    """INSERT OR IGNORE INTO EpisodeProgress(
+                        tmdb_id, season_number, episode_number, media_key,
+                        position_ms, duration_ms, watch_progress, is_completed,
+                        last_played_at, sync_status, sync_version
+                    )
+                    SELECT p.tmdb_id, p.season_number, p.episode_number, p.media_key,
+                           p.position_ms, p.duration_ms, p.watch_progress, 1,
+                           -- 不复制主记录版本: EpisodeProgress 版本独立递增, 回填使用 0 基线避免压过远端更新进度/墓碑。
+                           p.last_played_at, p.sync_status, 0
+                    FROM PlaybackRecord p
+                    WHERE p.is_completed = 1
+                      AND p.tmdb_id IS NOT NULL
+                      AND p.season_number IS NOT NULL
+                      AND p.episode_number IS NOT NULL
+                      AND p.episode_number > 0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM EpisodeProgressTombstone t
+                          WHERE t.tmdb_id = p.tmdb_id
+                            AND t.season_number = p.season_number
+                            AND t.episode_number = p.episode_number
+                      )""".trimIndent(),
+                )
+            }
             sanitizePlaybackState(connection, System.currentTimeMillis().coerceAtLeast(0L))
 
             statement.execute(

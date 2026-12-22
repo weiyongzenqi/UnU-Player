@@ -63,6 +63,25 @@ class MpvLifecycleStateTest {
     }
 
     @Test
+    fun `READY 发布后的清理异常也能进入失败清理并重试`() {
+        val state = MpvLifecycleState()
+        state.beginInitialization()
+        state.publishReady()
+
+        // init 在 READY 之后还有补发尺寸/销毁旧 Surface 的收尾步骤；那里抛异常时
+        // 必须允许走同一个失败清理入口，否则 native 实例泄漏且 phase 卡在 READY。
+        state.beginFailedCleanup()
+        assertFalse(state.isReady)
+        assertFalse(state.callbacksEnabled)
+        assertFailsWith<IllegalStateException> { state.beginInitialization() }
+
+        state.finishFailedCleanup()
+        state.beginInitialization()
+        assertFalse(state.publishReady())
+        assertTrue(state.isReady)
+    }
+
+    @Test
     fun `快速退出可在 READY 发布前中止初始化`() {
         val state = MpvLifecycleState()
         state.beginInitialization()

@@ -129,7 +129,7 @@ data class ScheduleSnapshot(
 
 /**
  * 历史季度快照(网关 /sn 聚合): entries 已按 weekday/在看人数排序并关联库匹配与观看标记。
- * truncated = 网关侧某月数据被单月 200 条封顶截断(正常年份不触发); total 为网关聚合的原始条数。
+ * truncated = 网关侧某月数据被单月 400 条封顶截断(实测各月 118~154 条, 正常年份不触发); total 为网关聚合的原始条数。
  */
 data class ScheduleSeasonSnapshot(
     val year: Int,

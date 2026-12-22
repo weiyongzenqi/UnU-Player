@@ -126,6 +126,114 @@ class PlaybackSyncMergeTest {
     }
 
     @Test
+    fun `完成态跨设备合并单调且不被更晚半截会话覆盖`() = runBlocking {
+        runWithRepository { repo, _ ->
+            val mediaKey = "sync:completed"
+            // A 设备看完: 版本 3、完成、位置 98s。
+            repo.applyMergedRecord(
+                record(mediaKey, positionMs = 98_000, syncVersion = 3, isCompleted = 1),
+            )
+            // B 设备后来打开并只看了 10s: 版本 4(入口 upsert +1)、未完成。
+            repo.applySyncMergeBatch(
+                PlaybackSyncMergeBatch(
+                    historyEpoch = repo.getPlaybackHistoryEpoch(),
+                    records = listOf(record(mediaKey, positionMs = 10_000, syncVersion = 4, isCompleted = 0)),
+                    episodeProgress = emptyList(),
+                    recordDeletions = emptyList(),
+                    progressDeletions = emptyList(),
+                ),
+            )
+            val merged = assertNotNull(repo.getByMediaKey(mediaKey))
+            assertEquals(4L, merged.sync_version, "进度字段仍由更高版本会话获胜")
+            assertEquals(10_000L, merged.position_ms)
+            assertEquals(1L, merged.is_completed, "已完成不得被更晚的半截会话覆盖")
+
+            // 反向: 本地是更高版本的未完成, 远端旧版本已完成 → 合并后仍已完成且保留本地新进度。
+            val reverseKey = "sync:completed-reverse"
+            repo.applyMergedRecord(
+                record(reverseKey, positionMs = 20_000, syncVersion = 5, isCompleted = 0),
+            )
+            repo.applySyncMergeBatch(
+                PlaybackSyncMergeBatch(
+                    historyEpoch = repo.getPlaybackHistoryEpoch(),
+                    records = listOf(record(reverseKey, positionMs = 95_000, syncVersion = 3, isCompleted = 1)),
+                    episodeProgress = emptyList(),
+                    recordDeletions = emptyList(),
+                    progressDeletions = emptyList(),
+                ),
+            )
+            val reverseMerged = assertNotNull(repo.getByMediaKey(reverseKey))
+            assertEquals(5L, reverseMerged.sync_version)
+            assertEquals(20_000L, reverseMerged.position_ms)
+            assertEquals(1L, reverseMerged.is_completed, "旧版本的完成态也必须保留")
+        }
+    }
+
+    @Test
+    fun `EpisodeProgress 完成态合并同样单调`() = runBlocking {
+        runWithRepository { repo, _ ->
+            val triple = Triple(88L, 1L, 5L)
+            repo.applyMergedEpisodeProgress(
+                progress(triple, mediaKey = "sync:ep-completed", syncVersion = 2, isCompleted = 1),
+            )
+            repo.applySyncMergeBatch(
+                PlaybackSyncMergeBatch(
+                    historyEpoch = repo.getPlaybackHistoryEpoch(),
+                    records = emptyList(),
+                    episodeProgress = listOf(
+                        progress(triple, mediaKey = "sync:ep-completed", syncVersion = 3, isCompleted = 0),
+                    ),
+                    recordDeletions = emptyList(),
+                    progressDeletions = emptyList(),
+                ),
+            )
+            val merged = assertNotNull(repo.getEpisodeProgressByTriple(88L, 1L, 5L))
+            assertEquals(3L, merged.sync_version)
+            assertEquals(1L, merged.is_completed, "三元组完成态不得被更晚半截会话覆盖")
+
+            val reverseTriple = Triple(89L, 1L, 6L)
+            repo.applyMergedEpisodeProgress(
+                progress(reverseTriple, mediaKey = "sync:ep-reverse", syncVersion = 4, isCompleted = 0),
+            )
+            repo.applySyncMergeBatch(
+                PlaybackSyncMergeBatch(
+                    historyEpoch = repo.getPlaybackHistoryEpoch(),
+                    records = emptyList(),
+                    episodeProgress = listOf(
+                        progress(reverseTriple, mediaKey = "sync:ep-reverse", syncVersion = 2, isCompleted = 1),
+                    ),
+                    recordDeletions = emptyList(),
+                    progressDeletions = emptyList(),
+                ),
+            )
+            val reverseMerged = assertNotNull(repo.getEpisodeProgressByTriple(89L, 1L, 6L))
+            assertEquals(4L, reverseMerged.sync_version)
+            assertEquals(1L, reverseMerged.is_completed)
+        }
+    }
+
+    @Test
+    fun `强制同步写也不得降低完成态`() = runBlocking {
+        runWithRepository { repo, _ ->
+            val key = "sync:force-completed"
+            repo.applyMergedRecord(record(key, positionMs = 98_000, syncVersion = 3, isCompleted = 1))
+            // 直接走公开 force-write 入口(不经 mergePlaybackRecordDimensions)写未完成: 完成态仍必须单调。
+            repo.applyMergedRecord(record(key, positionMs = 10_000, syncVersion = 4, isCompleted = 0))
+            val merged = assertNotNull(repo.getByMediaKey(key))
+            assertEquals(4L, merged.sync_version)
+            assertEquals(10_000L, merged.position_ms)
+            assertEquals(1L, merged.is_completed, "force-update 不得把已完成写回未完成")
+
+            val triple = Triple(77L, 1L, 4L)
+            repo.applyMergedEpisodeProgress(progress(triple, mediaKey = key, syncVersion = 2, isCompleted = 1))
+            repo.applyMergedEpisodeProgress(progress(triple, mediaKey = key, syncVersion = 3, isCompleted = 0))
+            val ep = assertNotNull(repo.getEpisodeProgressByTriple(77L, 1L, 4L))
+            assertEquals(3L, ep.sync_version)
+            assertEquals(1L, ep.is_completed, "三元组 force-update 不得把已完成写回未完成")
+        }
+    }
+
+    @Test
     fun `clear all 推进 epoch 后忽略旧快照`() = runBlocking {
         runWithRepository { repo, _ ->
         val mediaKey = "sync:epoch"
@@ -222,6 +330,7 @@ class PlaybackSyncMergeTest {
         danmakuId: Long? = null,
         danmakuVersion: Long = 0,
         danmakuUpdatedAt: Long = 0,
+        isCompleted: Long = 0,
     ): PlaybackRecord = PlaybackRecord(
         id = 0,
         media_key = mediaKey,
@@ -232,7 +341,7 @@ class PlaybackSyncMergeTest {
         position_ms = positionMs,
         duration_ms = 100_000,
         watch_progress = positionMs.toDouble() / 100_000.0,
-        is_completed = 0,
+        is_completed = isCompleted,
         tmdb_id = null,
         season_number = null,
         episode_number = null,
@@ -252,6 +361,7 @@ class PlaybackSyncMergeTest {
         triple: Triple<Long, Long, Long>,
         mediaKey: String,
         syncVersion: Long,
+        isCompleted: Long = 0,
     ): EpisodeProgress = EpisodeProgress(
         tmdb_id = triple.first,
         season_number = triple.second,
@@ -260,7 +370,7 @@ class PlaybackSyncMergeTest {
         position_ms = 10_000,
         duration_ms = 100_000,
         watch_progress = 0.1,
-        is_completed = 0,
+        is_completed = isCompleted,
         last_played_at = syncVersion,
         sync_status = 0,
         sync_version = syncVersion,

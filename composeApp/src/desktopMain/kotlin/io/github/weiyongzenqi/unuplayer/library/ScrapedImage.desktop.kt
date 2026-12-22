@@ -5,7 +5,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.produceState
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
-import coil3.network.ktor3.KtorNetworkFetcherFactory
+import io.github.weiyongzenqi.unuplayer.core.network.gatewayImageFetcherFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import io.github.weiyongzenqi.unuplayer.core.media.MediaSourceKind
@@ -87,7 +87,9 @@ private suspend fun existingLocalFile(imagePath: String): java.io.File? = withCo
 private val ensureKtorNetworkLoader = run {
     SingletonImageLoader.setSafe { context ->
         ImageLoader.Builder(context)
-            .components { add(KtorNetworkFetcherFactory()) }
+            .components { add(gatewayImageFetcherFactory()) }
+            // 与 GatewayConnectionOptions 的同名注册保持同一份缓存上限(两处 setSafe 先到先得)。
+            .memoryCache { desktopImageMemoryCache() }
             .build()
     }
 }

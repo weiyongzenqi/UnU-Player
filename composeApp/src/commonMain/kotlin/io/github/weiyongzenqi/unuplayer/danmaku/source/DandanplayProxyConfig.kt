@@ -24,9 +24,18 @@ internal object DandanplayProxyConfig {
 
 
 
-    /** 运行时解密出代理端点。 */
-    fun proxyUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_URL_HEX, GATEWAY_CLIENT_MASK)
+    /** 运行时解密出内置代理端点。 */
+    fun builtinProxyUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_URL_HEX, GATEWAY_CLIENT_MASK)
+
+    /** 运行时解析代理端点（支持自定义网关基础地址）。 */
+    fun proxyUrl(): String = io.github.weiyongzenqi.unuplayer.core.network.GatewayEndpointResolver.resolve(
+        builtinProxyUrl(),
+        "/dandan",
+    )
 
     /** 运行时解密出 API Key。 */
-    fun apiKey(): String = decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+    fun apiKey(): String =
+        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+            decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+        }
 }

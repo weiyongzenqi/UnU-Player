@@ -131,11 +131,17 @@ private val sharedHttpClient: HttpClient get() = sharedHttpClientDelegate.value
 private val strictHttpClientDelegate = lazy {
     HttpClient(OkHttp) {
         followRedirects = false
+        install(io.github.weiyongzenqi.unuplayer.core.network.GatewayHostThrottlePlugin)
         engine {
             config {
+                dns(io.github.weiyongzenqi.unuplayer.core.network.GatewayDns())
+                proxySelector(io.github.weiyongzenqi.unuplayer.core.network.GatewayProxySelector())
                 connectTimeout(15, TimeUnit.SECONDS)
                 readTimeout(60, TimeUnit.SECONDS)
                 writeTimeout(60, TimeUnit.SECONDS)
+                // 严格客户端只承载 JSON/受控图片；加单次总超时防慢速滴流长期占用。
+                // 流式/视频共享客户端(上方 sharedHttpClient)保持不设 callTimeout。
+                callTimeout(60, TimeUnit.SECONDS)
             }
         }
     }

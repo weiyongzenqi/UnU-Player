@@ -324,6 +324,29 @@ class PlaybackRecordRepositoryImpl private constructor(
             }
         }
 
+    /**
+     * push 快照: 五个维度必须同事务读齐。读到一半插进"清空历史"(epoch+1 + 删表)会产出
+     * 新 epoch + 旧记录的组合, 对端按旧快照合并后把已删进度灌回来。
+     */
+    override suspend fun readSyncSnapshot(): PlaybackSyncSnapshot = withContext(Dispatchers.IO) {
+        queries.transactionWithResult {
+            PlaybackSyncSnapshot(
+                records = queries.listAll().executeAsList(),
+                episodeProgress = queries.episodeProgressListAll().executeAsList(),
+                historyEpoch = queries.getPlaybackHistoryEpoch().executeAsOne(),
+                recordDeletions = queries.listPlaybackRecordTombstones().executeAsList().map {
+                    PlaybackRecordDeletion(it.media_key, it.media_identity, it.deleted_at, it.sync_version)
+                },
+                progressDeletions = queries.listEpisodeProgressTombstones().executeAsList().map {
+                    EpisodeProgressDeletion(
+                        it.tmdb_id, it.season_number, it.episode_number,
+                        it.media_key, it.media_identity, it.deleted_at, it.sync_version,
+                    )
+                },
+            )
+        }
+    }
+
     override suspend fun applySyncMergeBatch(batch: PlaybackSyncMergeBatch): PlaybackSyncMergeResult =
         withContext(Dispatchers.IO) { queries.applyPlaybackSyncMergeBatch(batch, ::notifyChanged) }
 

@@ -4,6 +4,7 @@ import io.github.weiyongzenqi.unuplayer.bangumi.BangumiGatewayEndpoint
 import io.github.weiyongzenqi.unuplayer.bangumi.BangumiScrapeApi
 import io.github.weiyongzenqi.unuplayer.bangumi.gatewayEndpointOrNull
 import io.github.weiyongzenqi.unuplayer.domain.SettingsRepository
+import io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
 import io.github.weiyongzenqi.unuplayer.domain.bangumiEndpoints
 import io.github.weiyongzenqi.unuplayer.library.ScrapeFactory
 import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepository
@@ -22,15 +23,31 @@ class SettingsAwareScheduleRepository(
     private var delegate: ScheduleRepositoryImpl? = null
     private var configuration: Configuration? = null
 
-    override suspend fun load(forceRefresh: Boolean): ScheduleSnapshot = current().load(forceRefresh)
+    override suspend fun load(forceRefresh: Boolean): ScheduleSnapshot {
+        requireOnlineAnimeEnabled()
+        return current().load(forceRefresh)
+    }
 
-    override suspend fun loadSeason(year: Int, quarterMonth: Int, forceRefresh: Boolean): ScheduleSeasonSnapshot =
-        current().loadSeason(year, quarterMonth, forceRefresh)
+    override suspend fun loadSeason(year: Int, quarterMonth: Int, forceRefresh: Boolean): ScheduleSeasonSnapshot {
+        requireOnlineAnimeEnabled()
+        return current().loadSeason(year, quarterMonth, forceRefresh)
+    }
 
-    override suspend fun searchAnime(query: String, limit: Int): List<ScheduleEntry> =
-        current().searchAnime(query, limit)
+    override suspend fun searchAnime(query: String, limit: Int): List<ScheduleEntry> {
+        requireOnlineAnimeEnabled()
+        return current().searchAnime(query, limit)
+    }
 
-    override suspend fun resolveAnime(subjectId: Long): ScheduleEntry? = current().resolveAnime(subjectId)
+    override suspend fun resolveAnime(subjectId: Long): ScheduleEntry? {
+        requireOnlineAnimeEnabled()
+        return current().resolveAnime(subjectId)
+    }
+
+    /** 番剧识别关=纯播放器模式: 时间表任何在线读写都不得发请求; setWatched/setStatus 仅本地数据库操作不拦截。 */
+    private suspend fun requireOnlineAnimeEnabled() {
+        settingsRepository.awaitLoaded()
+        check(settingsRepository.state.value.recognizeAnime) { RECOGNIZE_ANIME_DISABLED_MESSAGE }
+    }
 
     override suspend fun setWatched(entry: ScheduleEntry, watched: Boolean) {
         current().setWatched(entry, watched)
@@ -44,6 +61,7 @@ class SettingsAwareScheduleRepository(
         settingsRepository.awaitLoaded()
         val settings = settingsRepository.state.value
         val nextConfiguration = Configuration(
+            gatewayBaseUrl = settings.gatewayBaseUrl,
             dandanplayUseProxy = settings.dandanplayUseProxy,
             dandanplayAppId = settings.dandanplayAppId,
             dandanplayAppSecret = settings.dandanplayAppSecret,
@@ -70,6 +88,7 @@ class SettingsAwareScheduleRepository(
     }
 
     private data class Configuration(
+        val gatewayBaseUrl: String,
         val dandanplayUseProxy: Boolean,
         val dandanplayAppId: String,
         val dandanplayAppSecret: String,

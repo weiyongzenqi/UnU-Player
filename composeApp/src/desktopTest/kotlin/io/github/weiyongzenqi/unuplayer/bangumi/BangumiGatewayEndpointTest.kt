@@ -31,33 +31,53 @@ class BangumiGatewayEndpointTest {
     }
 
     @Test
-    fun `图片鉴权仅注入完整相同的网关origin`() {
+    fun `网关条目404不再请求官方路径`() = runBlocking {
+        withServer { baseUrl, server ->
+            var gatewayCalls = 0
+            var officialCalls = 0
+            server.createContext("/bgm/s/404") { gatewayCalls++; it.respond(404) }
+            server.createContext("/v0/subjects/404") { officialCalls++; it.respond(200, "{}") }
+            val endpoint = BangumiGatewayEndpoint(baseUrl = "$baseUrl/bgm", apiKey = "test-key-0123456789abcdef")
+            assertNull(BangumiCatalogApi(baseUrl = baseUrl, gateway = endpoint).getSubject(404))
+            assertNull(BangumiScrapeApi(baseUrl = baseUrl, gateway = endpoint).getSubject(404))
+            assertEquals(2, gatewayCalls)
+            assertEquals(0, officialCalls)
+        }
+    }
+
+    @Test
+    fun `图片鉴权仅注入完整同源且路径位于网关模块前缀的URL`() {
         val gateway = Url(BangumiGatewayConfig.imageBaseUrl())
         val scheme = gateway.protocol.name
         val host = gateway.host
         val defaultPort = gateway.protocol.defaultPort
         val otherPort = if (gateway.port == 65_535) 65_534 else gateway.port + 1
+        val gatewayPath = gateway.encodedPath.trimEnd('/')
 
         assertEquals(
             setOf("User-Agent", "X-API-Key"),
-            gatewayImageAuthHeaders("$scheme://$host/other/path/avatar.jpg").keys,
-            "路径不属于 origin，网关同源的其他路径仍应携带鉴权",
+            gatewayImageAuthHeaders("$scheme://$host$gatewayPath/avatar.jpg").keys,
+            "完整网关模块路径应携带鉴权",
+        )
+        assertTrue(
+            gatewayImageAuthHeaders("$scheme://$host/other/path/avatar.jpg").isEmpty(),
+            "同源但非网关模块路径不得携带密钥",
         )
         assertEquals(
             setOf("User-Agent", "X-API-Key"),
-            gatewayImageAuthHeaders("$scheme://$host:$defaultPort/i/avatar.jpg").keys,
+            gatewayImageAuthHeaders("$scheme://$host:$defaultPort$gatewayPath/avatar.jpg").keys,
             "显式默认端口应与省略默认端口视为同源",
         )
-        assertTrue(gatewayImageAuthHeaders("http://$host/i/avatar.jpg").isEmpty(), "HTTP 降级不得携带 key")
+        assertTrue(gatewayImageAuthHeaders("http://$host$gatewayPath/avatar.jpg").isEmpty(), "HTTP 降级不得携带 key")
         assertTrue(
-            gatewayImageAuthHeaders("$scheme://$host:$otherPort/i/avatar.jpg").isEmpty(),
+            gatewayImageAuthHeaders("$scheme://$host:$otherPort$gatewayPath/avatar.jpg").isEmpty(),
             "同主机异端口不得携带 key",
         )
         assertTrue(
-            gatewayImageAuthHeaders("$scheme://sub.$host/i/avatar.jpg").isEmpty(),
+            gatewayImageAuthHeaders("$scheme://sub.$host$gatewayPath/avatar.jpg").isEmpty(),
             "子域不得继承网关 key",
         )
-        assertEquals(APP_USER_AGENT, gatewayImageAuthHeaders("$scheme://$host/i/avatar.jpg")["User-Agent"])
+        assertEquals(APP_USER_AGENT, gatewayImageAuthHeaders("$scheme://$host$gatewayPath/avatar.jpg")["User-Agent"])
         assertEquals(APP_USER_AGENT, bangumiImageRequestHeaders("https://lain.bgm.tv/pic/avatar.jpg")["User-Agent"])
     }
 

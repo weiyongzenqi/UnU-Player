@@ -58,7 +58,11 @@ class BangumiContentImageRepositoryTest {
     fun `成功返回图片字节`() = runBlocking {
         withServer { baseUrl, server ->
             val payload = imageBytes(128)
-            server.createContext("/ok.png") { it.respond(200, "image/png", payload) }
+            server.createContext("/ok.png") {
+                assertEquals(null, it.requestHeaders.getFirst("X-API-Key"), "评论外链不能携带网关凭据")
+                assertEquals("/ok.png", it.requestURI.path)
+                it.respond(200, "image/png", payload)
+            }
             val repo = BangumiContentImageRepository(httpClient = HttpClient(OkHttp))
 
             assertContentEquals(payload, repo.load("$baseUrl/ok.png"))

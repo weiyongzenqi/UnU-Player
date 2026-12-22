@@ -3,6 +3,7 @@ package io.github.weiyongzenqi.unuplayer.library
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DandanplayApi
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.runBlocking
@@ -12,6 +13,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class DandanplayScrapeProviderTest {
 
@@ -84,6 +86,50 @@ class DandanplayScrapeProviderTest {
 
             val provider = DandanplayScrapeProvider(DandanplayApi(baseUrl = serverUrl, httpClient = testClient()))
             assertNull(provider.matchSeason("test.mkv", "abc", 1024))
+        }
+    }
+
+    @Test
+    fun `Cloudflare挑战与429写入共享退避`() = runBlocking {
+        HostRateLimit.resetForTest { 0L }
+        try {
+            withServer { serverUrl, server ->
+                server.createContext("/api/v2/search/anime") { exchange ->
+                    exchange.responseHeaders.add("cf-mitigated", "challenge")
+                    exchange.responseHeaders.add("cf-ray", "8abc-SJC")
+                    exchange.respond(403, "blocked")
+                }
+
+                val error = assertFailsWith<RuntimeException> {
+                    DandanplayScrapeProvider(
+                        DandanplayApi(baseUrl = serverUrl, httpClient = testClient()),
+                    ).search("测试番剧")
+                }
+                assertTrue(error.message.orEmpty().contains("Cloudflare 验证挑战"), error.message)
+                assertTrue(error.message.orEmpty().contains("cf-ray=8abc-SJC"), error.message)
+                assertEquals(
+                    30_000L,
+                    HostRateLimit.remainingMillisForUrl("$serverUrl/api/v2/search/anime"),
+                )
+            }
+            withServer { serverUrl, server ->
+                server.createContext("/api/v2/search/anime") { exchange ->
+                    exchange.responseHeaders.add("Retry-After", "2")
+                    exchange.respond(429, "slow")
+                }
+
+                assertFailsWith<RuntimeException> {
+                    DandanplayScrapeProvider(
+                        DandanplayApi(baseUrl = serverUrl, httpClient = testClient()),
+                    ).search("测试番剧")
+                }
+                assertEquals(
+                    2_000L,
+                    HostRateLimit.remainingMillisForUrl("$serverUrl/api/v2/search/anime"),
+                )
+            }
+        } finally {
+            HostRateLimit.resetForTest()
         }
     }
 

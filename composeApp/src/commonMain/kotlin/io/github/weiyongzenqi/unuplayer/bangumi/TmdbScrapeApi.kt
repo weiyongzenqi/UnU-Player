@@ -1,6 +1,10 @@
 package io.github.weiyongzenqi.unuplayer.bangumi
 
 import io.github.weiyongzenqi.unuplayer.core.network.APP_USER_AGENT
+import io.github.weiyongzenqi.unuplayer.core.network.CloudflareProtection
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
+import io.github.weiyongzenqi.unuplayer.core.network.RequestPacing
+import io.github.weiyongzenqi.unuplayer.core.network.RetryAfter
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
@@ -13,9 +17,6 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -23,16 +24,19 @@ import kotlinx.serialization.json.Json
  * TMDB Gateway 客户端。候选评分和图片落库仍由现有刮削层负责，本类只处理窄协议映射。
  *
  * 三类 JSON 元数据请求均通过自建网关，并只在 `X-API-Key` 请求头携带内置客户端 key；
- * 客户端不再保存 TMDB 官方 token，也不会在网关失败时静默回退直连。图片 CDN 当前仍按
- * 网关响应约定直连 `image.tmdb.org`，后续启用图片代理时只需替换 [imageUrl] 的边界。
+ * 客户端不再保存 TMDB 官方 token，也不会在网关失败时静默回退直连。图片默认使用
+ * 网关固定图床入口与 original 尺寸；显式注入 imageBaseUrl 仍保留测试/自定义能力。
  */
 class TmdbScrapeApi(
-    private val apiKey: String = TmdbGatewayConfig.apiKey(),
+    apiKey: String? = null,
     private val httpClient: HttpClient = createStrictHttpClient(),
-    baseUrl: String = TmdbGatewayConfig.baseUrl(),
+    baseUrl: String? = null,
     private val imageBaseUrl: String = DEFAULT_IMAGE_BASE_URL,
 ) {
-    private val gatewayBaseUrl = baseUrl.trimEnd('/')
+    private val apiKeyOverride = apiKey
+    private val baseUrlOverride = baseUrl
+    private val effectiveApiKey: String get() = apiKeyOverride ?: TmdbGatewayConfig.apiKey()
+    private val gatewayBaseUrl: String get() = (baseUrlOverride ?: TmdbGatewayConfig.baseUrl()).trimEnd('/')
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -145,19 +149,34 @@ class TmdbScrapeApi(
         )
     }
 
-    /** 拼接 TMDB 图片 CDN URL；当前图片链路不经过 Gateway。 */
-    fun imageUrl(path: String, size: String): String = "$imageBaseUrl/$size$path"
+    /**
+     * 默认图片与 JSON 使用同一网关；显式注入的图片基址仅供独立源/测试装配。
+     *
+     * 默认尺寸取 w780：客户端落盘受 4 MiB 单文件上限约束，原图 backdrop 常见 1.5~5 MB
+     * 会直接下载失败；需要原图的调用点显式传 "original"。
+     */
+    fun imageUrl(path: String, size: String = "w780"): String =
+        if (imageBaseUrl == DEFAULT_IMAGE_BASE_URL) gatewayAssetUrl("tmdb", "/t/p/$size$path", gatewayBaseUrl)
+        else "$imageBaseUrl/$size$path"
 
     private suspend fun executeGet(path: String, parameters: Map<String, String>): String {
-        require(apiKey.isNotBlank()) { "TMDB Gateway API key 不能为空" }
-        requestMutex.withLock { awaitRequestSlot() }
-        return httpClient.prepareGet(gatewayBaseUrl + path) {
+        val key = effectiveApiKey
+        require(key.isNotBlank()) { "TMDB Gateway API key 不能为空" }
+        val base = gatewayBaseUrl
+        val requestUrl = base + path
+        HostRateLimit.awaitUrl(requestUrl)
+        RequestPacing.awaitSlot(key = "tmdb:$base", intervalMillis = MIN_REQUEST_INTERVAL_MS)
+        return httpClient.prepareGet(requestUrl) {
             header(HttpHeaders.Accept, ContentType.Application.Json.toString())
             header(HttpHeaders.UserAgent, USER_AGENT)
-            header(API_KEY_HEADER, apiKey)
+            header(API_KEY_HEADER, key)
             parameters.forEach { (name, value) -> parameter(name, value) }
         }.execute { response ->
             if (!response.status.isSuccess()) {
+                val status = response.status.value
+                val headers = response.headers
+                val retryHeader = headers[HttpHeaders.RetryAfter]
+                HostRateLimit.recordResponse(requestUrl, status, headers)
                 val errorBody = try {
                     readLimitedJson(response.bodyAsChannel(), MAX_ERROR_RESPONSE_BYTES)
                 } catch (error: CancellationException) {
@@ -170,12 +189,13 @@ class TmdbScrapeApi(
                 }
                 val error = envelope?.error
                 val retryAfter = error?.retryAfterSeconds
-                    ?: response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()
+                    ?: RetryAfter.secondsUntil(retryHeader, platformTimeMillis())
                 throw TmdbApiException(
-                    statusCode = response.status.value,
+                    statusCode = status,
                     errorCode = error?.code,
-                    requestId = error?.requestId ?: response.headers[REQUEST_ID_HEADER],
+                    requestId = error?.requestId ?: headers[REQUEST_ID_HEADER],
                     retryAfterSeconds = retryAfter,
+                    diagnostic = CloudflareProtection.diagnosticSuffix(status, headers),
                 )
             }
             try {
@@ -198,22 +218,14 @@ class TmdbScrapeApi(
         throw TmdbApiException(message = "TMDB Gateway 响应格式无效", cause = error)
     }
 
-    private suspend fun awaitRequestSlot() {
-        val now = platformTimeMillis()
-        val waitMillis = (nextRequestAt - now).coerceAtLeast(0L)
-        if (waitMillis > 0) delay(waitMillis)
-        nextRequestAt = platformTimeMillis() + MIN_REQUEST_INTERVAL_MS
-    }
-
     private companion object {
-        val requestMutex = Mutex()
-        var nextRequestAt = 0L
         const val API_KEY_HEADER = "X-API-Key"
         const val REQUEST_ID_HEADER = "X-Request-Id"
         const val USER_AGENT = APP_USER_AGENT
         const val DEFAULT_IMAGE_BASE_URL = "https://image.tmdb.org/t/p"
         const val MAX_KEYWORD_LENGTH = 120
-        const val MIN_REQUEST_INTERVAL_MS = 250L
+        // 网关默认 TMDB per-key 60/min；留 5% 余量防止边界抖动。
+        const val MIN_REQUEST_INTERVAL_MS = 1_050L
         const val MAX_SUCCESS_RESPONSE_BYTES = 1024 * 1024
         const val MAX_ERROR_RESPONSE_BYTES = 64 * 1024
     }
@@ -226,7 +238,8 @@ internal class TmdbApiException(
     val retryAfterSeconds: Long? = null,
     message: String = buildMessage(statusCode, errorCode),
     cause: Throwable? = null,
-) : RuntimeException(message, cause) {
+    diagnostic: String = "",
+) : RuntimeException(if (message.isNotEmpty() && diagnostic.isNotEmpty()) message + diagnostic else message, cause) {
     companion object {
         private fun buildMessage(statusCode: Int?, errorCode: String?): String = buildString {
             append("TMDB Gateway 请求失败")

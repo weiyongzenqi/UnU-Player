@@ -76,6 +76,20 @@ interface PlaybackRecordRepository {
     suspend fun listPlaybackRecordDeletions(): List<PlaybackRecordDeletion> = emptyList()
     suspend fun listEpisodeProgressDeletions(): List<EpisodeProgressDeletion> = emptyList()
 
+    /**
+     * push 用的整体一致性快照。默认实现逐项读取, 只为接口兼容(测试替身/纯内存实现);
+     * 生产实现必须覆盖为**单个读事务**: 分开读时 epoch 与记录/墓碑可能来自不同时点,
+     * 上传出"新 epoch + 旧数据"的组合, 对端会按旧 epoch 把已删除进度灌回来
+     * (见 [PlaybackSyncSnapshot])。
+     */
+    suspend fun readSyncSnapshot(): PlaybackSyncSnapshot = PlaybackSyncSnapshot(
+        records = listAll(),
+        episodeProgress = listAllEpisodeProgress(),
+        historyEpoch = getPlaybackHistoryEpoch(),
+        recordDeletions = listPlaybackRecordDeletions(),
+        progressDeletions = listEpisodeProgressDeletions(),
+    )
+
     /** 严格同步批量合并；生产实现必须在一个数据库事务内重读并应用全部候选。 */
     suspend fun applySyncMergeBatch(batch: PlaybackSyncMergeBatch): PlaybackSyncMergeResult {
         // 仅为轻量测试替身保留兼容默认实现；Android/Desktop SQLDelight 实现会覆盖为单事务版本。

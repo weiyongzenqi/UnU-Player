@@ -47,7 +47,7 @@ import io.github.weiyongzenqi.unuplayer.ui.posterwall.librarySourceKindLabel
 import io.github.weiyongzenqi.unuplayer.smb.SmbConnectionRepository
 import io.github.weiyongzenqi.unuplayer.webdav.WebDavConnectionRepository
 
-/** 海报墙设置区(androidMain actual)。配置项+刮削库管理+数据清理+功能介绍。 */
+/** 海报墙设置区(androidMain actual)。仅保留展示/扫描配置与功能说明；管理类操作在「其他」页。 */
 @Composable
 actual fun PosterWallSettingsSlot(
     repository: SettingsRepository,
@@ -60,16 +60,9 @@ actual fun PosterWallSettingsSlot(
     val scope = rememberCoroutineScope()
     val settings by repository.state.collectAsStateWithLifecycle()
     var libraries by remember { mutableStateOf(emptyList<LibraryConfig>()) }
-    var cacheSize by remember { mutableStateOf(0L) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var showClearConfirm by remember { mutableStateOf(false) }
-    var dbLocation by remember { mutableStateOf(DatabaseLocationStore.get(context)) }
-    var showDbLocationConfirm by remember { mutableStateOf(false) }
-    var migrating by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         libraries = scrapedRepo.listLibraries()
-        cacheSize = PosterCache.get(context).sizeBytes()
     }
 
     // Column 不加 padding: SubsectionTitle/SwitchRow/SliderRow/RadioRow 自带 16dp 水平内边距,
@@ -264,8 +257,7 @@ actual fun PosterWallSettingsSlot(
                 scope.launch {
                     repository.update { it.copy(posterWallImageCacheSizeMb = newSizeMb) }
                     PosterCache.get(context).updateMaxSizeBytes(newSizeMb.toLong() * 1024L * 1024L)
-                    cacheSize = PosterCache.get(context).sizeBytes()
-                }
+                            }
             },
             valueRange = 50f..2000f,
             steps = 38,
@@ -277,215 +269,11 @@ actual fun PosterWallSettingsSlot(
             onCheckedChange = { v -> scope.launch { repository.update { it.copy(posterWallWalAutoCheckpoint = v) } } },
         )
         Text(
-            "图片缓存占用 ${FileFormatUtil.formatSize(cacheSize)}",
+            "缓存占用与分类清理、刮削库与屏蔽管理已移到「其他」页。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
-        Button(
-            onClick = {
-                scope.launch {
-                    PosterCache.get(context).clear()
-                    cacheSize = PosterCache.get(context).sizeBytes()
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("清理图片缓存") }
-        Button(
-            onClick = { showClearConfirm = true },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("清空刮削数据") }
-        Button(
-            onClick = { scope.launch { scrapedRepo.checkpointTruncate() } },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("优化数据库(TRUNCATE)") }
-
-        // 数据库位置(internal /data 私有; external Android/data 用户可见可管理)
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("数据库位置", style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    if (dbLocation == DatabaseLocationStore.EXTERNAL)
-                        "外部存储 · Android/data(用户可见, 隐私较低)"
-                    else
-                        "内部存储 · /data(隐私高)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            TextButton(
-                enabled = !migrating,
-                onClick = { showDbLocationConfirm = true },
-            ) {
-                Text(if (dbLocation == DatabaseLocationStore.EXTERNAL) "切到内部" else "切到外部")
-            }
-        }
-        if (showDbLocationConfirm) {
-            val target = if (dbLocation == DatabaseLocationStore.EXTERNAL) DatabaseLocationStore.INTERNAL else DatabaseLocationStore.EXTERNAL
-            AlertDialog(
-                onDismissRequest = { showDbLocationConfirm = false },
-                title = { Text("切换数据库位置") },
-                text = {
-                    Text(
-                        if (target == DatabaseLocationStore.EXTERNAL)
-                            "数据库将迁移到 Android/data 目录(用户可见可管理), 隐私性有所下降。WebDAV 密码等敏感信息仍保存在应用私有目录(/data)不受影响。切换后应用将自动重启。"
-                        else
-                            "数据库将迁移回应用私有目录(/data), 隐私性更高。切换后应用将自动重启。"
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showDbLocationConfirm = false
-                        migrating = true
-                        scope.launch {
-                            val ok = withContext(Dispatchers.IO) { UnuDatabaseProvider.migrate(context, target) }
-                            if (ok) {
-                                // 重启 app: 新进程 get 读新位置打开迁移后的库
-                                context.packageManager.getLaunchIntentForPackage(context.packageName)
-                                    ?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    ?.let { context.startActivity(it) }
-                                Process.killProcess(Process.myPid())
-                            } else {
-                                migrating = false
-                                dbLocation = DatabaseLocationStore.get(context)
-                            }
-                        }
-                    }) { Text("确认切换并重启") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDbLocationConfirm = false }) { Text("取消") }
-                },
-            )
-        }
-
-        if (showClearConfirm) {
-            AlertDialog(
-                onDismissRequest = { showClearConfirm = false },
-                title = { Text("清空刮削数据") },
-                text = { Text("将删除所有番剧/季/剧集索引(保留刮削库配置), 需重新扫描") },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showClearConfirm = false
-                        scope.launch {
-                            PosterCache.get(context).clear()
-                            scrapedRepo.deleteAllScrapedData()
-                            cacheSize = PosterCache.get(context).sizeBytes()
-                            libraries = scrapedRepo.listLibraries()
-                        }
-                    }) { Text("确认") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
-                },
-            )
-        }
-
-        // === 刮削库管理 ===
-        SubsectionTitle("刮削库管理")
-        libraries.forEach { lib ->
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "${lib.name}（${librarySourceKindLabel(lib.sourceKind)}）",
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = {
-                    scope.launch { repository.update { it.copy(posterWallDefaultLibraryId = lib.id) } }
-                }) { Text("设默认") }
-                TextButton(onClick = {
-                    scope.launch {
-                        scrapedRepo.deleteLibrary(lib.id)
-                        libraries = scrapedRepo.listLibraries()
-                    }
-                }) { Text("删除") }
-            }
-        }
-        Button(
-            onClick = { showAddDialog = true },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("添加刮削库") }
-
-        LibraryTransferSection(
-            scrapedRepo = scrapedRepo,
-            webDavRepo = webDavRepo,
-            smbRepo = smbRepo,
-            scanCoordinator = scanCoordinator,
-            settings = settings,
-        )
-
-        if (showAddDialog) {
-            var webDavConnections by remember { mutableStateOf(emptyList<WebDavConnection>()) }
-            var smbConnections by remember { mutableStateOf(emptyList<SmbConnection>()) }
-            LaunchedEffect(Unit) {
-                webDavConnections = webDavRepo.loadAll()
-                smbConnections = smbRepo?.loadAll().orEmpty()
-            }
-            AddLibraryDialog(
-                webDavConnections = webDavConnections,
-                smbConnections = smbConnections,
-                onConfirm = { name, sourceKind, connectionId, localUri, rootPath, scanMode, anchorFilenames ->
-                    scope.launch {
-                        scrapedRepo.addLibrary(
-                            name = name,
-                            sourceKind = sourceKind,
-                            connectionId = connectionId,
-                            localUri = localUri,
-                            rootPath = rootPath,
-                            scanDepth = settings.posterWallScanDepth,
-                            scanMode = scanMode,
-                            anchorFilenames = anchorFilenames,
-                        )
-                        libraries = scrapedRepo.listLibraries()
-                    }
-                    showAddDialog = false
-                },
-                onDismiss = { showAddDialog = false },
-            )
-        }
-
-        // === 屏蔽管理 ===
-        SubsectionTitle("屏蔽管理")
-        var blocked by remember { mutableStateOf<List<ScrapedBlocked>>(emptyList()) }
-        LaunchedEffect(libraries) {
-            blocked = libraries.flatMap {
-                runSuspendCatching { scrapedRepo.listBlocked(it.id) }.getOrDefault(emptyList())
-            }
-        }
-        if (blocked.isEmpty()) {
-            Text(
-                "无屏蔽番剧",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        } else {
-            blocked.forEach { b ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        b.title ?: b.show_path.trimEnd('/').substringAfterLast('/'),
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        scope.launch {
-                            scrapedRepo.unblock(b.id)
-                            blocked = libraries.flatMap {
-                                runSuspendCatching { scrapedRepo.listBlocked(it.id) }.getOrDefault(emptyList())
-                            }
-                        }
-                    }) { Text("恢复") }
-                }
-            }
-        }
 
         // === 功能介绍 ===
         SubsectionTitle("功能介绍")

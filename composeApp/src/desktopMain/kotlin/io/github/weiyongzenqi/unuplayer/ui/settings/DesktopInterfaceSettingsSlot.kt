@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import io.github.weiyongzenqi.unuplayer.domain.DesktopLayout
 import io.github.weiyongzenqi.unuplayer.domain.SettingsRepository
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
 
@@ -16,6 +17,17 @@ actual fun DesktopInterfaceSettingsSlot(
     repository: SettingsRepository,
 ) {
     Column(Modifier.fillMaxWidth()) {
+        SubsectionTitle("导航布局")
+        RadioRow(
+            label = "侧边栏",
+            selected = state.desktopLayout == DesktopLayout.SIDEBAR,
+            onSelect = { scope.launch { repository.update { it.copy(desktopLayout = DesktopLayout.SIDEBAR) } } },
+        )
+        RadioRow(
+            label = "顶部标签",
+            selected = state.desktopLayout == DesktopLayout.TOP_TABS,
+            onSelect = { scope.launch { repository.update { it.copy(desktopLayout = DesktopLayout.TOP_TABS) } } },
+        )
         SubsectionTitle("Windows 窗口")
         SwitchRow(
             title = "允许后台运行",

@@ -27,7 +27,7 @@ fun interface BangumiTmdbBridge {
  */
 class BangumiExtLinkerBridge internal constructor(
     private val httpClient: HttpClient = createStrictHttpClient(),
-    private val dataUrl: String = DEFAULT_DATA_URL,
+    private val dataUrl: String = defaultLinkerDataUrl(),
     private val cache: BangumiExtLinkerCache = sharedBangumiExtLinkerCache,
 ) : BangumiTmdbBridge {
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
@@ -45,6 +45,7 @@ class BangumiExtLinkerBridge internal constructor(
         val body = httpClient.prepareGet(dataUrl) {
             header(HttpHeaders.Accept, ContentType.Application.Json.toString())
             header(HttpHeaders.UserAgent, USER_AGENT)
+            gatewayImageAuthHeaders(dataUrl).forEach { (name, value) -> header(name, value) }
         }.execute { response ->
             if (!response.status.isSuccess()) {
                 response.bodyAsChannel().cancel(null)
@@ -74,7 +75,7 @@ class BangumiExtLinkerBridge internal constructor(
     }
 
     private companion object {
-        const val DEFAULT_DATA_URL = "https://rhilip.github.io/BangumiExtLinker/data/anime_map.json"
+        fun defaultLinkerDataUrl(): String = BangumiGatewayConfig.apiBaseUrl().trimEnd('/') + "/linker"
         const val USER_AGENT = APP_USER_AGENT
         const val MAX_DATASET_BYTES = 24 * 1024 * 1024
         const val BANGUMI_ANIME_TYPE = 2

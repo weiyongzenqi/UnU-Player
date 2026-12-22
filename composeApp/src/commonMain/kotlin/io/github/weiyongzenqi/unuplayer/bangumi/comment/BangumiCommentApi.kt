@@ -372,6 +372,10 @@ internal fun BangumiUserDto.toAuthor(
     nickname = nickname.take(MAX_AUTHOR_NAME_LENGTH),
     signature = sign?.take(MAX_AUTHOR_SIGNATURE_LENGTH),
     avatarUrl = sequenceOf(avatar?.small, avatar?.medium, avatar?.large)
+        .map { value ->
+            if (value != null && io.ktor.http.Url(io.github.weiyongzenqi.unuplayer.bangumi.GATEWAY_BANGUMI_ENDPOINTS.imageBaseUrl).host.lowercase() in allowedAvatarHosts)
+                io.github.weiyongzenqi.unuplayer.bangumi.publicImageUrl(value) else value
+        }
         .firstOrNull { isAllowedBangumiAvatarUrl(it, allowedAvatarHosts) },
 )
 

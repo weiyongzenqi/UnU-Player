@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -74,9 +75,12 @@ import androidx.compose.ui.platform.LocalDensity
 import kotlin.math.abs
 import io.github.weiyongzenqi.unuplayer.core.platform.AppNotif
 import io.github.weiyongzenqi.unuplayer.ui.AppBackHandler
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.media.MediaEntry
@@ -84,6 +88,7 @@ import io.github.weiyongzenqi.unuplayer.core.media.PlayableMedia
 import io.github.weiyongzenqi.unuplayer.core.media.AnimePlaybackContext
 import io.github.weiyongzenqi.unuplayer.core.media.withPlaybackQueue
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
+import io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
 import io.github.weiyongzenqi.unuplayer.library.AnimeScraper
 import io.github.weiyongzenqi.unuplayer.library.EpisodeThumbCoordinator
 import io.github.weiyongzenqi.unuplayer.library.EpisodeThumbGenerator
@@ -193,6 +198,9 @@ fun AnimeDetailScreen(
     handleSystemBack: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
+    // 详情页手动/后台在线任务(封面恢复、TMDB 补全、刮削弹窗应用)的独立作用域:
+    // 关闭弹窗后任务可继续, 但识别开关关闭时必须立即取消子任务, 防止继续向网关发后续请求。
+    val onlineScope = rememberCoroutineScope()
     val recognizeAnimeState = rememberUpdatedState(globalSettings.recognizeAnime)
     val bangumiEndpoints = globalSettings.bangumiEndpoints()
     val commentProvider = remember(bangumiEndpoints.identity) {
@@ -283,6 +291,9 @@ fun AnimeDetailScreen(
         mutableStateOf(EpisodeThumbFallbackDecision.WAIT_FOR_ONLINE_MATCH)
     }
     var loading by remember { mutableStateOf(true) }
+    // 首次加载失败状态: 读取 show/季度/剧集失败或记录不存在时整页可见错误+重试, 不伪装成空详情页。
+    var loadError by remember(showId) { mutableStateOf<String?>(null) }
+    var detailReloadToken by remember(showId) { mutableLongStateOf(0L) }
     var detailsReady by remember(showId) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
@@ -333,6 +344,38 @@ fun AnimeDetailScreen(
     // 仅用户点「重试」才恢复, 不自动循环。
     var posterRestoreNeeded by remember(showId) { mutableStateOf(false) }
     var posterRestoreInProgress by remember(showId) { mutableStateOf(false) }
+
+    // 番剧识别关闭 = 纯播放器模式: 关闭在线弹窗并清掉在线请求相关提示。
+    LaunchedEffect(globalSettings.recognizeAnime) {
+        if (!globalSettings.recognizeAnime) {
+            onlineScope.coroutineContext.cancelChildren()
+            showScrapeDialog = false
+            showBangumiLinkDialog = false
+            topicDialogTarget = null
+            reviewDialogTarget = null
+            autoScrapeBannerMessage = null
+            scrapeMessage = null
+        }
+    }
+    // 首载错误态接管整页时: 关闭在线与本页弹窗/菜单并取消在途在线任务, 防止错误页仍触发操作或请求。
+    LaunchedEffect(loadError) {
+        if (loadError != null) {
+            onlineScope.coroutineContext.cancelChildren()
+            showScrapeDialog = false
+            showBangumiLinkDialog = false
+            topicDialogTarget = null
+            reviewDialogTarget = null
+            showDeleteDialog = false
+            showBlockDialog = false
+            showClearCacheDialog = false
+            showOverrideDialog = false
+            showRestoreNfoDialog = false
+            showStopAutoScrapeDialog = false
+            moreMenuExpanded = false
+            scheduleStatusMenuExpanded = false
+            scrapeMessage = null
+        }
+    }
 
     val selectedSeason = seasons.getOrNull(selectedSeasonIndex)
     // 详情页可以在同一季的上下部分间切换；所有有路径归属的操作必须跟随当前页签的物理 Show，
@@ -411,12 +454,15 @@ fun AnimeDetailScreen(
     }
 
     // 加载某季剧集 + 批量查播放进度
-    suspend fun loadEpisodes(seasonId: Long) {
+    suspend fun loadEpisodes(seasonId: Long, propagateFailure: Boolean = false) {
         // U-2: 世代令牌。快速切季时慢的旧季加载完成后不得覆盖新季已显示的剧集列表与进度
         // (修复前两个并发 loadEpisodes 乱序完成会把列表写回旧季, 与选中 Tab 不一致)。
         val generation = ++loadEpisodesGeneration
-        // U-1: 读失败降级为空列表(同 U-1 纪律), 快速切季竞态时也不因 DB 瞬时异常崩详情页。
-        val eps = runSuspendCatching { scrapedRepo.listEpisodes(seasonId) }.getOrDefault(emptyList())
+        // U-1: 读失败降级为空列表(同 U-1 纪律), 快速切季竞态时也不因 DB 瞬时异常崩详情页;
+        // 首次加载传 propagateFailure=true, 由调用方把失败显示为页面错误而不是空剧集。
+        val epsResult = runSuspendCatching { scrapedRepo.listEpisodes(seasonId) }
+        if (epsResult.isFailure && propagateFailure) epsResult.getOrThrow()
+        val eps = epsResult.getOrDefault(emptyList())
         if (generation != loadEpisodesGeneration) return
         episodes = eps
         val targetSeason = seasons.firstOrNull { it.id == seasonId }
@@ -482,7 +528,7 @@ fun AnimeDetailScreen(
      */
     suspend fun loadMergedSeasons(s: ScrapedShow?): List<ScrapedSeason> {
         if (s == null) return emptyList()
-        val own = runSuspendCatching { scrapedRepo.listSeasons(s.id) }.getOrDefault(emptyList())
+        val own = runSuspendCatching { scrapedRepo.listSeasons(s.id) }.getOrThrow()
         if (s.tmdb_id == null || own.size != 1) return sortLogicalSeasons(own)
         val allTmdbSeasons = runSuspendCatching {
             scrapedRepo.listSeasonsByTmdb(library.id, s.tmdb_id)
@@ -491,22 +537,53 @@ fun AnimeDetailScreen(
     }
 
     // 首次加载: show -> seasons -> 首季 episodes
-    LaunchedEffect(showId) {
+    LaunchedEffect(showId, detailReloadToken) {
         loading = true
         detailsReady = false
+        loadError = null
         try {
-            // U-1: show 读失败(库已被删/SQLite 异常)降级为"无数据详情页"(show=null, 空季列表,
-            // 该状态 UI 已能正常渲染), 不向 LaunchedEffect 抛致 Recomposer 崩溃。
-            val s = runSuspendCatching { scrapedRepo.getShow(showId) }.getOrNull()
+            // 读取失败与记录不存在都要明确展示错误+重试, 不降级为"无数据详情页"。
+            val showResult = runSuspendCatching { scrapedRepo.getShow(showId) }
+            val s = showResult.getOrNull()
+            if (showResult.isFailure) {
+                loadError = "番剧详情加载失败：${showResult.exceptionOrNull()?.message ?: "请稍后重试"}"
+                show = null
+                seasons = emptyList()
+                episodes = emptyList()
+                return@LaunchedEffect
+            }
+            if (s == null) {
+                loadError = "番剧记录不存在（可能已被删除）"
+                show = null
+                seasons = emptyList()
+                episodes = emptyList()
+                return@LaunchedEffect
+            }
             show = s
-            val merged = loadMergedSeasons(s)
+            val merged = try {
+                loadMergedSeasons(s)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                loadError = "季度列表加载失败：${t.message ?: "请稍后重试"}"
+                seasons = emptyList()
+                episodes = emptyList()
+                return@LaunchedEffect
+            }
             seasons = merged
             loadOnlineMeta(s, merged)
             if (merged.isNotEmpty()) {
                 // 从哪张物理卡进入就默认选其所属分段；逻辑卡仍能切到同 TMDB 的其它目录。
-                val idx = merged.indexOfFirst { it.show_id == s?.id }.coerceAtLeast(0)
+                val idx = merged.indexOfFirst { it.show_id == s.id }.coerceAtLeast(0)
                 selectedSeasonIndex = idx
-                loadEpisodes(merged[idx].id)
+                try {
+                    loadEpisodes(merged[idx].id, propagateFailure = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    loadError = "剧集列表加载失败：${t.message ?: "请稍后重试"}"
+                    episodes = emptyList()
+                }
             }
         } finally {
             detailsReady = true
@@ -585,8 +662,9 @@ fun AnimeDetailScreen(
         globalSettings.recognizeAnime,
         commentSubjectResolutionKey,
         detailsReady,
+        loadError,
     ) {
-        if (!globalSettings.recognizeAnime || !detailsReady) {
+        if (!globalSettings.recognizeAnime || !detailsReady || loadError != null) {
             commentState.deactivate()
             commentBoxState.deactivate()
             topicState.deactivate()
@@ -633,12 +711,12 @@ fun AnimeDetailScreen(
     BangumiCommentAutoLoadEffect(
         state = commentState,
         listState = commentListState,
-        enabled = globalSettings.recognizeAnime && !commentSubjectResolving &&
+        enabled = globalSettings.recognizeAnime && loadError == null && !commentSubjectResolving &&
             pagerState.settledPage == DetailTabPage.COMMENTS.index,
     )
     BangumiAutoLoadMoreEffect(
         listState = commentBoxListState,
-        enabled = globalSettings.recognizeAnime && !commentSubjectResolving &&
+        enabled = globalSettings.recognizeAnime && loadError == null && !commentSubjectResolving &&
             pagerState.settledPage == DetailTabPage.COMMENT_BOX.index,
         hasMore = commentBoxState.hasMore,
         error = commentBoxState.error,
@@ -647,7 +725,7 @@ fun AnimeDetailScreen(
     )
     BangumiAutoLoadMoreEffect(
         listState = topicListState,
-        enabled = globalSettings.recognizeAnime && !commentSubjectResolving &&
+        enabled = globalSettings.recognizeAnime && loadError == null && !commentSubjectResolving &&
             pagerState.settledPage == DetailTabPage.TOPICS.index,
         hasMore = topicState.hasMore,
         error = topicState.error,
@@ -817,13 +895,14 @@ fun AnimeDetailScreen(
     // 注: 局部函数不能用 private 修饰符, 且须定义在调用方之前(Kotlin 局部函数不支持前向引用)。
     // DB 读失败降级为旧数据继续渲染(U-1 纪律), 不向调用方抛异常(自动刮削 job 无 catch, 异常会击穿协程)。
     suspend fun reloadAfterRefresh(s: ScrapedShow) {
-        val updated = runSuspendCatching { scrapedRepo.getShow(s.id) }.getOrDefault(s)
+        val reloaded = runSuspendCatching { scrapedRepo.getShow(s.id) }
+        val updated = reloaded.getOrDefault(s)
         show = updated
         // 锚定物理目录+季号而非完整 selectionKey(含漂移): 手动改漂移后同季键会失配,
         // 页签不应因此跳回第一个。
         val currentAnchor = seasons.getOrNull(selectedSeasonIndex)
             ?.let { it.show_id to it.season_number }
-        val merged = loadMergedSeasons(updated)
+        val merged = runSuspendCatching { loadMergedSeasons(updated) }.getOrElse { seasons }
         seasons = merged
         loadOnlineMeta(updated, merged)
         if (merged.isNotEmpty()) {
@@ -832,6 +911,7 @@ fun AnimeDetailScreen(
             selectedSeasonIndex = if (idx >= 0) idx else 0
             loadEpisodes(merged[selectedSeasonIndex].id)
         }
+        if (reloaded.isSuccess) loadError = null
         onShowChanged()
     }
 
@@ -844,8 +924,8 @@ fun AnimeDetailScreen(
     }
 
     // 每次进入该番剧详情页后按番剧自身的扫描时间做低频深探测；海报墙顶部增量扫描不进入已记录番剧目录。
-    LaunchedEffect(activeShow?.id, detailsReady) {
-        if (!detailsReady || libraryRefreshReady) return@LaunchedEffect
+    LaunchedEffect(activeShow?.id, detailsReady, loadError) {
+        if (!detailsReady || loadError != null || libraryRefreshReady) return@LaunchedEffect
         val current = activeShow
         if (current == null) {
             libraryRefreshReady = true
@@ -886,8 +966,12 @@ fun AnimeDetailScreen(
     // 封面重试条判据重求值(批次C): 初始加载/任意刷新(reloadAfterRefresh→loadOnlineMeta)/自动刮削
     // 完成后 onlineMetaBySeasonId 变化都会重跑; needsPosterRestore 内含真实文件存在性复核,
     // 「本地路径仍在但文件已删」也会命中提示。
-    LaunchedEffect(activeShow?.id, scraper, onlineMetaBySeasonId, detailsReady) {
-        if (!detailsReady) return@LaunchedEffect
+    LaunchedEffect(activeShow?.id, scraper, onlineMetaBySeasonId, detailsReady, globalSettings.recognizeAnime, loadError) {
+        if (!detailsReady || loadError != null) return@LaunchedEffect
+        if (!globalSettings.recognizeAnime) {
+            posterRestoreNeeded = false
+            return@LaunchedEffect
+        }
         val s = activeShow ?: return@LaunchedEffect
         val scr = scraper
         posterRestoreNeeded = if (scr == null) {
@@ -899,10 +983,15 @@ fun AnimeDetailScreen(
 
     /** 手动重试恢复在线封面(批次C): 走 restoreOnlineImages 完整恢复通道, 完成后复查 needs 并刷新显示。 */
     fun retryPosterRestore() {
+        if (loadError != null) return
+        if (!globalSettings.recognizeAnime) {
+            AppNotif.toast(RECOGNIZE_ANIME_DISABLED_MESSAGE)
+            return
+        }
         val s = activeShow ?: return
         val scr = scraper ?: return
         if (posterRestoreInProgress) return
-        scope.launch {
+        onlineScope.launch {
             posterRestoreInProgress = true
             try {
                 runSuspendCatching {
@@ -968,6 +1057,11 @@ fun AnimeDetailScreen(
         blockThumbFallback: Boolean = true,
         isAutoTmdbPrompt: Boolean = false,
     ) {
+        if (loadError != null) return
+        if (!globalSettings.recognizeAnime) {
+            AppNotif.toast(RECOGNIZE_ANIME_DISABLED_MESSAGE)
+            return
+        }
         scrapeDialogInitialSource = initialSource
         scrapeDialogAutoSearch = autoSearch
         scrapeDialogBlocksThumbFallback = blockThumbFallback
@@ -979,6 +1073,8 @@ fun AnimeDetailScreen(
     }
 
     suspend fun openPendingTmdbPrompt(s: ScrapedShow, scr: AnimeScraper): Boolean {
+        if (loadError != null) return false
+        if (!globalSettings.recognizeAnime) return false
         if (showScrapeDialog || autoTmdbPromptHandled.value) return false
         val failure = runSuspendCatching {
             scrapedRepo.getTmdbAutoMatchFailure(library.id, s.show_path)
@@ -1055,9 +1151,21 @@ fun AnimeDetailScreen(
     // 修复(2026-08-13): 不再等待 48h 深探测(libraryRefreshReady)完成——老番剧每次进入先做完整
     // 深扫描(逐季 PROPFIND, 慢源可分钟级)且失败不自愈, 刮削被门住即"点进番剧概率性不刮削、
     // 反复进出几次才开始"。深探测降级为后台补充刷新, 与本效果并行; 刮削只依赖初始详情加载。
-    LaunchedEffect(activeShow?.id, scraper, detailsReady, autoScrapeGeneration) {
-        if (!detailsReady) return@LaunchedEffect
+    LaunchedEffect(activeShow?.id, scraper, detailsReady, autoScrapeGeneration, globalSettings.recognizeAnime, loadError) {
+        if (!detailsReady || loadError != null) return@LaunchedEffect
         val s = activeShow ?: return@LaunchedEffect
+        if (!globalSettings.recognizeAnime) {
+            // 番剧识别关闭: 不读在线刮削状态、不发任何请求; 保留本地集照兜底路径。
+            episodeThumbFallbackDecision = initialEpisodeThumbFallbackDecision(
+                needsOnlineScrape = true,
+                canRunAutoScrape = false,
+                hasMissingEpisodeThumb = hasMissingEpisodeThumbCandidate(
+                    nfoThumbsByEpisode = episodes.associate { it.episode_number to it.thumb_path },
+                    onlineThumbsByEpisode = onlineEpisodeByNumber.mapValues { it.value.thumbPath },
+                ),
+            )
+            return@LaunchedEffect
+        }
         if (autoScrapeTriggered.value) return@LaunchedEffect
         val selectedSeasonNeedsEpisodeThumb = hasMissingEpisodeThumbCandidate(
             nfoThumbsByEpisode = episodes.associate { it.episode_number to it.thumb_path },
@@ -1404,6 +1512,8 @@ fun AnimeDetailScreen(
                     )
                 },
                 actions = {
+                    // 首载加载中与错误态由页面主区接管: 隐藏刷新/标记/隐藏/更多菜单, 避免加载中打开破坏性弹窗或错误页发在线请求。
+                    if (loadError == null && !loading) {
                     // 刷新此番剧: 单番剧重扫, 重新解析 nfo + 剧集
                     IconButton(onClick = { refreshShow() }, enabled = !refreshing && !detailOperationInProgress && activeShow != null) {
                         if (refreshing) {
@@ -1476,7 +1586,8 @@ fun AnimeDetailScreen(
                         ) {
                             DropdownMenuItem(
                                 text = { Text("在线刮削/纠正") },
-                                enabled = scraper != null && activeShow != null && !refreshing && !detailOperationInProgress,
+                                enabled = globalSettings.recognizeAnime && scraper != null && activeShow != null &&
+                                    !refreshing && !detailOperationInProgress,
                                 onClick = {
                                     moreMenuExpanded = false
                                     openScrapeDialog(defaultScrapeDialogSource, autoSearch = true)
@@ -1485,7 +1596,8 @@ fun AnimeDetailScreen(
                             if (autoScrapeSuppressed) {
                                 DropdownMenuItem(
                                     text = { Text("重新开启自动刮削") },
-                                    enabled = scraper != null && activeShow != null && !refreshing && !detailOperationInProgress,
+                                    enabled = globalSettings.recognizeAnime && scraper != null && activeShow != null &&
+                                        !refreshing && !detailOperationInProgress,
                                     onClick = {
                                         moreMenuExpanded = false
                                         val target = activeShow
@@ -1504,7 +1616,8 @@ fun AnimeDetailScreen(
                             }
                             DropdownMenuItem(
                                 text = { Text("TMDB 补全") },
-                                enabled = scraper != null && activeShow != null && !refreshing && !detailOperationInProgress,
+                                enabled = globalSettings.recognizeAnime && scraper != null && activeShow != null &&
+                                    !refreshing && !detailOperationInProgress,
                                 onClick = {
                                     moreMenuExpanded = false
                                     val target = activeShow
@@ -1513,7 +1626,7 @@ fun AnimeDetailScreen(
                                     } else if (target != null) {
                                         directTmdbScrapeInProgress = true
                                         scrapeProgressMessage = "正在匹配 TMDB 图片与身份..."
-                                        scope.launch {
+                                        onlineScope.launch {
                                             try {
                                                 val result = runSuspendCatching {
                                                     scraper.enrichTmdb(
@@ -1586,7 +1699,7 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("恢复 NFO 刮削") },
-                                enabled = library.scanMode == ScanMode.NFO &&
+                                enabled = detailsReady && library.scanMode == ScanMode.NFO &&
                                     activeShow != null && !refreshing && !detailOperationInProgress,
                                 onClick = {
                                     moreMenuExpanded = false
@@ -1595,7 +1708,8 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("Bangumi 关联") },
-                                enabled = globalSettings.recognizeAnime && seasons.getOrNull(selectedSeasonIndex) != null,
+                                enabled = detailsReady && globalSettings.recognizeAnime &&
+                                    seasons.getOrNull(selectedSeasonIndex) != null,
                                 onClick = {
                                     moreMenuExpanded = false
                                     showBangumiLinkDialog = true
@@ -1603,6 +1717,7 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("本部专属设置") },
+                                enabled = detailsReady && activeShow != null && !refreshing,
                                 onClick = {
                                     moreMenuExpanded = false
                                     showOverrideDialog = true
@@ -1610,7 +1725,7 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("刷新(清除缓存)") },
-                                enabled = !refreshing && !detailOperationInProgress,
+                                enabled = detailsReady && activeShow != null && !refreshing && !detailOperationInProgress,
                                 onClick = {
                                     moreMenuExpanded = false
                                     showClearCacheDialog = true
@@ -1618,6 +1733,7 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("屏蔽") },
+                                enabled = detailsReady && activeShow != null && !refreshing,
                                 onClick = {
                                     moreMenuExpanded = false
                                     showBlockDialog = true
@@ -1625,6 +1741,7 @@ fun AnimeDetailScreen(
                             )
                             DropdownMenuItem(
                                 text = { Text("删除") },
+                                enabled = detailsReady && activeShow != null && !refreshing && !detailOperationInProgress,
                                 onClick = {
                                     moreMenuExpanded = false
                                     showDeleteDialog = true
@@ -1632,11 +1749,12 @@ fun AnimeDetailScreen(
                             )
                         }
                     }
+                    }
                 },
             )
         },
         floatingActionButton = {
-            if (showBackToTop) {
+            if (showBackToTop && loadError == null) {
                 SmallFloatingActionButton(
                     onClick = {
                         scope.launch {
@@ -1658,6 +1776,30 @@ fun AnimeDetailScreen(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentAlignment = Alignment.Center,
             ) { CircularProgressIndicator() }
+        } else if (loadError != null) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 24.dp),
+                ) {
+                    Text(
+                        text = loadError ?: "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center,
+                    )
+                    Row(
+                        modifier = Modifier.padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Button(onClick = { detailReloadToken++ }) { Text("重试") }
+                        TextButton(onClick = onBack) { Text("返回") }
+                    }
+                }
+            }
         } else {
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
                 if (detailOperationInProgress) {
@@ -1704,7 +1846,7 @@ fun AnimeDetailScreen(
                 }
                 // 封面下载失败重试条(批次C): 有远程 URL 但本地文件缺失时低调提示(surfaceVariant 背景),
                 // 手动「重试」走恢复通道; 成功后 needs 复查为 false 提示条消失, 失败不自动循环。
-                if (posterRestoreNeeded && !detailOperationInProgress) {
+                if (posterRestoreNeeded && !detailOperationInProgress && globalSettings.recognizeAnime) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2224,7 +2366,7 @@ fun AnimeDetailScreen(
 
     val bangumiShow = activeShow
     val bangumiSeason = seasons.getOrNull(selectedSeasonIndex)
-    if (showBangumiLinkDialog && bangumiShow != null && bangumiSeason != null) {
+    if (showBangumiLinkDialog && loadError == null && globalSettings.recognizeAnime && bangumiShow != null && bangumiSeason != null) {
             BangumiLinkDialog(
             show = bangumiShow,
             season = bangumiSeason,
@@ -2235,31 +2377,33 @@ fun AnimeDetailScreen(
         )
     }
 
-    topicDialogTarget?.let { topic ->
-        BangumiTopicDialog(
-            topic = topic,
-            provider = commentProvider,
-            emojiBaseUrl = bangumiEndpoints.imageBaseUrl,
-            allowedImageHosts = bangumiEndpoints.allowedAvatarHosts,
-            sourceLabel = bangumiEndpoints.sourceLabel,
-            onDismiss = { topicDialogTarget = null },
-        )
-    }
+    if (loadError == null) {
+        topicDialogTarget?.let { topic ->
+            BangumiTopicDialog(
+                topic = topic,
+                provider = commentProvider,
+                emojiBaseUrl = bangumiEndpoints.imageBaseUrl,
+                allowedImageHosts = bangumiEndpoints.allowedAvatarHosts,
+                sourceLabel = bangumiEndpoints.sourceLabel,
+                onDismiss = { topicDialogTarget = null },
+            )
+        }
 
-    reviewDialogTarget?.let { review ->
-        BangumiReviewDialog(
-            review = review,
-            provider = commentProvider,
-            emojiBaseUrl = bangumiEndpoints.imageBaseUrl,
-            allowedImageHosts = bangumiEndpoints.allowedAvatarHosts,
-            sourceLabel = bangumiEndpoints.sourceLabel,
-            onDismiss = { reviewDialogTarget = null },
-        )
+        reviewDialogTarget?.let { review ->
+            BangumiReviewDialog(
+                review = review,
+                provider = commentProvider,
+                emojiBaseUrl = bangumiEndpoints.imageBaseUrl,
+                allowedImageHosts = bangumiEndpoints.allowedAvatarHosts,
+                sourceLabel = bangumiEndpoints.sourceLabel,
+                onDismiss = { reviewDialogTarget = null },
+            )
+        }
     }
 
     // 在线刮削手动纠正弹窗
     val scrapeShow = activeShow
-    if (showScrapeDialog && scrapeShow != null && scraper != null) {
+    if (showScrapeDialog && loadError == null && globalSettings.recognizeAnime && scrapeShow != null && scraper != null) {
         ScrapeDialog(
             showTitle = scrapeShow.title,
             showPath = scrapeShow.show_path,
@@ -2270,7 +2414,7 @@ fun AnimeDetailScreen(
             initialSource = scrapeDialogInitialSource,
             autoSearchOnOpen = scrapeDialogAutoSearch,
             isAutoTmdbFailurePrompt = scrapeDialogIsAutoTmdbPrompt,
-            applicationScope = scope,
+            applicationScope = onlineScope,
             onPermanentlyDismissAutoTmdbPrompt = if (scrapeDialogIsAutoTmdbPrompt) {
                 {
                     scrapedRepo.suppressTmdbAutoMatchPrompt(library.id, scrapeShow.show_path)

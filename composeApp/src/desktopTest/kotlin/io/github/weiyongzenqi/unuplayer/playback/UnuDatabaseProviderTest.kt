@@ -1,5 +1,6 @@
 package io.github.weiyongzenqi.unuplayer.playback
 
+import app.cash.sqldelight.driver.jdbc.asJdbcDriver
 import org.sqlite.SQLiteDataSource
 import java.nio.file.Files
 import kotlin.io.path.deleteIfExists
@@ -96,6 +97,53 @@ class UnuDatabaseProviderTest {
                         "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_online_meta_dandanplay'",
                     ).use { rows -> assertTrue(rows.next()) }
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `迁移补齐已完成记录的 EpisodeProgress 且不复活墓碑`() {
+        withTempDataSource { raw, _ ->
+            val configured = configuredDesktopDataSource(raw)
+            val driver = configured.asJdbcDriver()
+            try {
+                UnuDatabase.Schema.create(driver)
+                configured.connection.use { connection ->
+                    connection.prepareStatement(
+                        """INSERT INTO PlaybackRecord(
+                            media_key, source_kind, url, title, is_completed,
+                            tmdb_id, season_number, episode_number, last_played_at, sync_version
+                        ) VALUES ('legacy-completed', 'LOCAL', 'legacy', '旧已完成', 1, 12, 1, 3, 99, 5)""",
+                    ).use { it.executeUpdate() }
+                }
+
+                ensureCurrentDesktopSchema(configured)
+
+                fun progressRow(): Pair<Long, Long>? = configured.connection.use { connection ->
+                    connection.createStatement().use { statement ->
+                        statement.executeQuery(
+                            "SELECT is_completed, sync_version FROM EpisodeProgress WHERE tmdb_id = 12 AND season_number = 1 AND episode_number = 3",
+                        ).use { rows ->
+                            if (rows.next()) rows.getLong(1) to rows.getLong(2) else null
+                        }
+                    }
+                }
+                assertEquals(1L to 0L, progressRow(), "旧库已完成主记录应补齐已完成进度行且不复制主行版本")
+
+                configured.connection.use { connection ->
+                    connection.createStatement().use { statement ->
+                        statement.execute("DELETE FROM EpisodeProgress")
+                        statement.execute(
+                            """INSERT INTO EpisodeProgressTombstone(
+                                tmdb_id, season_number, episode_number, deleted_at, sync_version
+                            ) VALUES (12, 1, 3, 100, 6)""",
+                        )
+                    }
+                }
+                ensureCurrentDesktopSchema(configured)
+                assertEquals(null, progressRow(), "迁移不得复活已 tombstone 的进度行")
+            } finally {
+                runCatching { driver.close() }
             }
         }
     }

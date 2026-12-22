@@ -7,10 +7,12 @@ import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DandanplayApi
 import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -93,39 +95,45 @@ class ScheduleRepositoryImpl(
         val shinItems = shinResult.value
         val dataItems = dataResult.value
 
-        val calendar = json.decodeFromString<List<BangumiCalendarDayDto>>(calendarBody)
-        val shinBySubject = shinItems.asSequence()
-            .filter { it.isOnAir && !it.isRestricted }
-            .mapNotNull { item -> item.bangumiId?.toLongOrNull()?.takeIf { it > 0L }?.let { it to item } }
-            .toMap()
-        val dataBySubject = dataItems.mapNotNull { item -> item.toMetadata() }.associateBy { it.subjectId }
+        // 解析与大数组映射放 Default: 周表条目数百条、季度数据可达数 MB, 这几段没有任何挂起点,
+        // 直接跑在 UI 协程里会卡住主线程(时间表首屏掉帧/无响应)。
+        val preliminaries = withContext(Dispatchers.Default) {
+            val calendar = json.decodeFromString<List<BangumiCalendarDayDto>>(calendarBody)
+            val shinBySubject = shinItems.asSequence()
+                .filter { it.isOnAir && !it.isRestricted }
+                .mapNotNull { item -> item.bangumiId?.toLongOrNull()?.takeIf { it > 0L }?.let { it to item } }
+                .toMap()
+            val dataBySubject = dataItems.mapNotNull { item -> item.toMetadata() }.associateBy { it.subjectId }
+            val watchesBySubject = watches.associateBy { it.subjectId }
 
-        val preliminaries = calendar.flatMap { day ->
-            day.items.mapNotNull { item ->
-                if (item.id <= 0L) return@mapNotNull null
-                val metadata = dataBySubject[item.id]
-                val localBroadcast = metadata?.broadcast?.let(::parseBroadcastLocal)
-                ScheduleEntry(
-                    subjectId = item.id,
-                    title = item.nameCn.takeIf { it.isNotBlank() } ?: item.name,
-                    originalTitle = item.name.takeIf { it.isNotBlank() && it != item.nameCn },
-                    weekday = localBroadcast?.weekday ?: item.airWeekday.takeIf { it in 1..7 }
-                        ?: day.weekday.id.coerceIn(1, 7),
-                    broadcastTime = localBroadcast?.shortTime,
-                    airDate = item.airDate,
-                    posterUrl = item.images?.large?.takeIf { it.isNotBlank() }
-                        ?: item.images?.common?.takeIf { it.isNotBlank() },
-                    rating = item.rating?.score?.takeIf { it > 0.0 },
-                    rank = item.rank?.takeIf { it > 0 },
-                    watchingCount = item.collection?.doing?.takeIf { it > 0 },
-                    animeId = shinBySubject[item.id]?.animeId?.takeIf { it > 0L },
-                    tmdbId = metadata?.tmdbId,
-                    libraryMatch = null,
-                    watched = watches.any { it.subjectId == item.id && it.status != ScheduleStatus.NONE },
-                    status = watches.firstOrNull { it.subjectId == item.id }?.status ?: ScheduleStatus.NONE,
-                )
-            }
-        }.distinctBy { it.subjectId }
+            calendar.flatMap { day ->
+                day.items.mapNotNull { item ->
+                    if (item.id <= 0L) return@mapNotNull null
+                    val metadata = dataBySubject[item.id]
+                    val localBroadcast = metadata?.broadcast?.let(::parseBroadcastLocal)
+                    val watch = watchesBySubject[item.id]
+                    ScheduleEntry(
+                        subjectId = item.id,
+                        title = item.nameCn.takeIf { it.isNotBlank() } ?: item.name,
+                        originalTitle = item.name.takeIf { it.isNotBlank() && it != item.nameCn },
+                        weekday = localBroadcast?.weekday ?: item.airWeekday.takeIf { it in 1..7 }
+                            ?: day.weekday.id.coerceIn(1, 7),
+                        broadcastTime = localBroadcast?.shortTime,
+                        airDate = item.airDate,
+                        posterUrl = item.images?.large?.takeIf { it.isNotBlank() }
+                            ?: item.images?.common?.takeIf { it.isNotBlank() },
+                        rating = item.rating?.score?.takeIf { it > 0.0 },
+                        rank = item.rank?.takeIf { it > 0 },
+                        watchingCount = item.collection?.doing?.takeIf { it > 0 },
+                        animeId = shinBySubject[item.id]?.animeId?.takeIf { it > 0L },
+                        tmdbId = metadata?.tmdbId,
+                        libraryMatch = null,
+                        watched = watch != null && watch.status != ScheduleStatus.NONE,
+                        status = watch?.status ?: ScheduleStatus.NONE,
+                    )
+                }
+            }.distinctBy { it.subjectId }
+        }
 
         val matches = scrapedRepository.findScheduleLibraryMatches(
             subjectIds = preliminaries.mapTo(linkedSetOf()) { it.subjectId },
@@ -166,13 +174,17 @@ class ScheduleRepositoryImpl(
             ?.takeIf { !forceRefresh && now - it.refreshedAt < MEMORY_TTL_MS }
             ?.let { return@withLock it }
         val watches = scrapedRepository.listScheduleWatches()
-        val season = parseSeasonSubjects(
-            body = bangumiGateway.seasonSubjects(year, quarterMonth),
-            watches = watches,
-            year = year,
-            quarterMonth = quarterMonth,
-            refreshedAt = now,
-        )
+        val body = bangumiGateway.seasonSubjects(year, quarterMonth)
+        // 季度聚合响应可达数 MB，解析同样不能占用主线程（见 load 的同款说明）。
+        val season = withContext(Dispatchers.Default) {
+            parseSeasonSubjects(
+                body = body,
+                watches = watches,
+                year = year,
+                quarterMonth = quarterMonth,
+                refreshedAt = now,
+            )
+        }
         // 库关联与标题兜底复用周表链路; 季度条目无 tmdbId/animeId, 仅 subjectId 查库 + 标题匹配。
         val matches = scrapedRepository.findScheduleLibraryMatches(
             subjectIds = season.entries.mapTo(linkedSetOf()) { it.subjectId },
@@ -180,15 +192,17 @@ class ScheduleRepositoryImpl(
             animeIds = emptySet(),
         )
         val titles = normalizedLibraryTitles()
-        val entries = season.entries.map { entry ->
-            entry.copy(
-                libraryMatch = selectPreferredScheduleMatch(entry, matches) ?: titleHint(entry, titles),
+        val entries = withContext(Dispatchers.Default) {
+            season.entries.map { entry ->
+                entry.copy(
+                    libraryMatch = selectPreferredScheduleMatch(entry, matches) ?: titleHint(entry, titles),
+                )
+            }.sortedWith(
+                compareBy<ScheduleEntry> { it.weekday }
+                    .thenByDescending { it.watchingCount ?: 0 }
+                    .thenBy { it.title },
             )
-        }.sortedWith(
-            compareBy<ScheduleEntry> { it.weekday }
-                .thenByDescending { it.watchingCount ?: 0 }
-                .thenBy { it.title },
-        )
+        }
         season.copy(entries = entries).also { seasonCache[cacheKey] = it }
     }
 

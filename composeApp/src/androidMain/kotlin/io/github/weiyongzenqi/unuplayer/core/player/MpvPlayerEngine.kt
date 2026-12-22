@@ -4,12 +4,17 @@ import android.content.Context
 import android.view.Surface
 import dev.jdtech.mpv.MPVLib
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import io.github.weiyongzenqi.unuplayer.core.platform.PlatformInfo
 import io.github.weiyongzenqi.unuplayer.platform.LogLevel
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -82,7 +87,9 @@ class MpvPlayerEngine(
     @Volatile private var pickedSubtitleMatch: TrackMatch? = null
     private val externalSubsLock = Any()
     private val externalSubtitles = mutableListOf<ExternalSubtitleEntry>()
-    @Volatile private var pendingTrackRestore: TrackRestoreSnapshot? = null
+    // 用 AtomicReference 而不是 volatile 字段: 事件线程恢复完成时要"确认还是自己那份再清",
+    // 读-比较-写必须是原子的, 否则旧回调可能把新一次 reinit 刚写入的快照清掉。
+    private val pendingTrackRestore = AtomicReference<TrackRestoreSnapshot?>(null)
 
     // B4-Android: 已有活跃播放时 loadfile replace 会先给旧文件发 END_FILE(reason=stop, 无 file-error),
     // 不加标志会被当 EOF 置 ENDED/eof=true, 重试加载时状态闪烁。load 前置位, END_FILE 无错且为真 → 跳过, FILE_LOADED 清。
@@ -91,6 +98,14 @@ class MpvPlayerEngine(
 
     private val _state = MutableStateFlow(PlayerState())
     override val state = _state.asStateFlow()
+
+    /** 一次性提示(如 HDR 直出失败自动降级 SDR); 不进入 [state], 由 UI 短暂展示。 */
+    private val noticeSequence = AtomicLong(0L)
+    // 用 Channel 而非 replay SharedFlow: 提示只应被消费一次, 页面重建/重新订阅不能把旧提示再弹一遍。
+    private val noticeChannel = Channel<PlayerNotice>(Channel.BUFFERED)
+    override val notices: Flow<PlayerNotice> = noticeChannel.receiveAsFlow()
+    /** 自动降级重试期间不发布中间 ERROR, 避免 UI/等待 Logic 把一次内部重试当成终态。 */
+    @Volatile private var suppressInitErrorState: Boolean = false
 
     /** 当前播放位置(ms)。time-pos 高频更新单独走此流, 不进 _state, 避免整个 UI 每帧重组。 */
     private val _position = MutableStateFlow(0L)
@@ -125,7 +140,15 @@ class MpvPlayerEngine(
         }
         // 失败后的同一 engine 重试不能保留旧 ERROR；否则调用方等待 READY/ERROR 时会立刻
         // 命中上一次错误，即使本次 native init 已成功也不会继续正常加载/播放。
-        _state.update { it.copy(status = PlaybackStatus.IDLE, buffering = false, error = null) }
+        // HDR reinit/降级内部的 init 保留 reinit 设置的 buffering 指示，避免重建期间误清 loading。
+        val keepReinitBuffering = synchronized(lifecycleLock) { reiniting }
+        _state.update {
+            it.copy(
+                status = PlaybackStatus.IDLE,
+                buffering = if (keepReinitBuffering) it.buffering else false,
+                error = null,
+            )
+        }
 
         var created: MPVLib? = null
         var nativeInitialized = false
@@ -220,6 +243,9 @@ class MpvPlayerEngine(
                 pendingDestroyTarget?.let { target ->
                     destroyNativeTarget(target, detachSurface = true, stopBeforeDestroy = false)
                 }
+                // 初始化事务全部走完(READY 已发布)才清失败标记。放在入口清会让"重试 init 进行中"
+                // 的并发 load 看到 mpv==null 且 initFailed=false, 误报"播放内核已释放"。
+                synchronized(lifecycleLock) { initFailed = false }
             }
         } catch (_: InitializationReleasedException) {
             cleanupAbortedInitialization(created, nativeInitialized)
@@ -275,12 +301,16 @@ class MpvPlayerEngine(
         _position.value = 0L
         _mediaInfo.value = null
         _tracks.value = TrackList()
-        _state.update {
-            it.copy(
-                status = PlaybackStatus.ERROR,
-                buffering = false,
-                error = "mpv init failed",
-            )
+        // 自动降级重试期间不发布中间 ERROR: 调用方会在重试也失败后发布最终错误,
+        // 避免 UI 或等待状态机的协程把一次内部重试当成终态。
+        if (!suppressInitErrorState) {
+            _state.update {
+                it.copy(
+                    status = PlaybackStatus.ERROR,
+                    buffering = false,
+                    error = "mpv init failed",
+                )
+            }
         }
         logLifecycleError("mpv init 失败: ${error.javaClass.simpleName}: ${error.message}")
 
@@ -461,7 +491,9 @@ class MpvPlayerEngine(
         val subtitleMatch = pickedSubtitleMatch
         val externalSubs = synchronized(externalSubsLock) { externalSubtitles.toList() }
         if (audioId != null || subtitleId != null || externalSubs.isNotEmpty()) {
-            pendingTrackRestore = TrackRestoreSnapshot(currentUrl, audioId, audioMatch, subtitleId, subtitleMatch, externalSubs)
+            pendingTrackRestore.set(
+                TrackRestoreSnapshot(currentUrl, audioId, audioMatch, subtitleId, subtitleMatch, externalSubs),
+            )
             logger?.appEvent(
                 "engine",
                 "reinit 轨道快照 aid=$audioId sid=$subtitleId 外挂字幕=${externalSubs.size}",
@@ -482,29 +514,61 @@ class MpvPlayerEngine(
                     // A-2: 退出中止 reinit 时清除 loading 指示, 不残留 buffering=true
                     // (修复前此路径直接 return, 新实例未建成无人清)。
                     _state.update { it.copy(buffering = false) }
+                    pendingTrackRestore.set(null)
                     return   // 退出已触发, 不建新 mpv(避免泄漏)
                 }
                 currentBackend = RenderBackend.VULKAN
                 reinitDone = true
             }
-            init(cfg)              // applyOptions 按 VULKAN: gpu-api=vulkan + hwdec=mediacodec-copy
+            // 首次 Vulkan init 失败也先不发布 ERROR: 紧接着会尝试 OpenGL/SDR 降级;
+            // 只有降级不适用或降级也失败时才在下方发布终态错误, 避免 UI/等待状态机看到中间 ERROR。
+            suppressInitErrorState = true
+            try {
+                init(cfg)          // applyOptions 按 VULKAN: gpu-api=vulkan + hwdec=mediacodec-copy
+            } finally {
+                suppressInitErrorState = false
+            }
+            // init 失败通常不抛到这里(初始化事务内部收敛并发布 ERROR), 只能看实例有没有真建好;
+            // 但 READY 之后的清理阶段异常确实会抛出(见下面的 catch), 两条路径都要回滚。
+            if (!synchronized(lifecycleLock) { mpv != null }) {
+                val rolled = rollbackVulkanReinit("init 未建成实例")
+                if (rolled) {
+                    when (fallbackToSdrAfterVulkanFailure(cfg, url, posMs, wasPaused, wasRate, wasVolume, wasMuted, "init 未建成实例")) {
+                        SdrFallbackOutcome.SUCCESS, SdrFallbackOutcome.ABORTED -> return
+                        SdrFallbackOutcome.FAILED -> publishHdrReinitFailure("HDR 模式切换失败")
+                    }
+                } else {
+                    // 极罕见的实例复活(不回滚后端): 快照不应留到后续无关加载。
+                    publishHdrReinitFailure("HDR 模式切换失败")
+                }
+                return
+            }
             if (url != null) {
                 // isReinitRestore=true: 保留 pendingTrackRestore 快照供 FILE_LOADED 后重放(新 load 才会清)。
-                if (!loadIfActive(url, isReinitRestore = true)) {
+                // 失败先只记录文案、不发布中间 ERROR: 紧接着会尝试 SDR 降级, 由最终结果统一发布状态。
+                var restoreFailureMessage: String? = null
+                if (!loadIfActive(
+                        url,
+                        isReinitRestore = true,
+                        suppressFailureState = true,
+                        onFailureMessage = { restoreFailureMessage = it },
+                    )
+                ) {
                     // loadIfActive 失败路径已 publishError(ERROR); 但紧接着的 destroy() 走 destroyCapture
                     // 会把 status 复位成 IDLE —— 需在 destroy 后把 ERROR 重新发布, 否则黑屏+无限转圈无错误
                     // 卡片无重试入口(与 A-2 "错误+加载中并存" 同族)。退出中止(released)时不打扰。
                     val releasedNow = synchronized(lifecycleLock) { released }
-                    val errMsg = _state.value.error
                     destroy()
-                    if (!releasedNow) {
-                        _state.update {
-                            it.copy(
-                                status = PlaybackStatus.ERROR,
-                                buffering = false,
-                                error = errMsg ?: "HDR 模式切换失败",
-                            )
+                    val rolled = rollbackVulkanReinit("恢复加载失败")
+                    if (releasedNow) {
+                        pendingTrackRestore.set(null)
+                        _state.update { it.copy(buffering = false) }
+                    } else if (rolled) {
+                        if (fallbackToSdrAfterVulkanFailure(cfg, url, posMs, wasPaused, wasRate, wasVolume, wasMuted, "恢复加载失败") == SdrFallbackOutcome.FAILED) {
+                            publishHdrReinitFailure(restoreFailureMessage ?: "HDR 模式切换失败")
                         }
+                    } else {
+                        publishHdrReinitFailure(restoreFailureMessage ?: "HDR 模式切换失败")
                     }
                     return
                 }
@@ -513,6 +577,7 @@ class MpvPlayerEngine(
                     // A-2: 同 released 分支, 清除 reinit 的 loading 指示。
                     _state.update { it.copy(buffering = false) }
                     destroy()
+                    pendingTrackRestore.set(null)
                     return
                 }
                 if (posMs > 500) seekTo(posMs)   // 恢复位置(太短不 seek, 省一次 range 请求)
@@ -524,14 +589,170 @@ class MpvPlayerEngine(
                 if (wasMuted) setMuted(true)
             }
         } catch (e: Throwable) {
+            val reason = "异常 ${e.javaClass.simpleName}"
+            val rolled = rollbackVulkanReinit(reason)
             logger?.appEvent("engine", "reinit Vulkan 失败: ${e.javaClass.simpleName}: ${e.message}")
-            // A-2: 失败路径同时清 buffering, 否则"错误 + 加载中"并存(新实例未建成无人清)。
-            _state.update {
-                it.copy(status = PlaybackStatus.ERROR, buffering = false, error = "HDR 模式切换失败")
+            val releasedNow = synchronized(lifecycleLock) { released }
+            if (rolled && !releasedNow &&
+                fallbackToSdrAfterVulkanFailure(cfg, url, posMs, wasPaused, wasRate, wasVolume, wasMuted, reason) != SdrFallbackOutcome.FAILED
+            ) {
+                return
             }
+            // 走到这里说明不会再有降级成功的实例承接快照: 退出、降级失败或实例仍存活但恢复异常。
+            publishHdrReinitFailure("HDR 模式切换失败")
         } finally {
             synchronized(lifecycleLock) { reiniting = false }
         }
+    }
+
+    /**
+     * Vulkan 重init 没有建成可用实例时的统一收尾。
+     *
+     * - 后端标记回滚 OpenGL：否则之后每次重试/换片仍按 Vulkan 选项初始化，在不支持 Vulkan
+     *   的设备上会永远失败，也失去回到 OpenGL 播 SDR 的机会。
+     * - 待恢复轨道快照**暂不清理**：调用方会立刻尝试自动降级 SDR 并沿用同一份快照重放手选轨道；
+     *   只有降级也失败、实例仍在但恢复异常或播放器已退出时，由调用方清掉快照。
+     * - `reinitDone` 保持置位：本次加载内不再自动重试 Vulkan，避免同一文件反复重建。
+     *
+     * 实例仍存活时不回滚：那说明 Vulkan 已经起来了，异常只发生在 init 之后的恢复步骤
+     * (seek/属性重放)，把标记改回 OpenGL 会让后续选项更新按错误的后端语义发给 Vulkan 实例。
+     */
+    private fun rollbackVulkanReinit(reason: String): Boolean {
+        val rolled = synchronized(lifecycleLock) {
+            if (mpv != null) {
+                false
+            } else {
+                currentBackend = RenderBackend.OPENGL
+                true
+            }
+        }
+        if (rolled) {
+            logger?.appEvent("engine", "Vulkan 重init 未建成实例, 后端回滚 OpenGL: $reason", LogLevel.INFO)
+        } else {
+            logger?.appEvent("engine", "重init 失败但实例仍在, 保留当前后端: $reason", LogLevel.WARN)
+        }
+        return rolled
+    }
+
+    private enum class SdrFallbackOutcome { SUCCESS, ABORTED, FAILED }
+
+    /**
+     * HDR reinit 最终失败收口: 发布终态 ERROR 与 gate 错误; 若此时播放器已退出, 只清缓冲与快照,
+     * 不发布错误态(退出中止任意阶段都不应打扰已结束的页面)。
+     */
+    private fun publishHdrReinitFailure(message: String) {
+        pendingTrackRestore.set(null)
+        if (synchronized(lifecycleLock) { released }) {
+            _state.update { it.copy(buffering = false) }
+            return
+        }
+        loadReadyGate.publishError {
+            _state.update {
+                it.copy(status = PlaybackStatus.ERROR, buffering = false, error = message)
+            }
+        }
+    }
+
+    /**
+     * Vulkan 直出失败后的自动降级：用 OpenGL + tone-map SDR 重新初始化并恢复同一文件。
+     *
+     * 仅在 [rollbackVulkanReinit] 判定实例不存在且未退出时调用（后端已是 OPENGL）。
+     * 中间失败不发布 ERROR（[suppressInitErrorState]），由调用方在最终仍失败时统一发布；
+     * 成功后发一条一次性 [PlayerNotice]，由播放页弹出提醒并继续播放。
+     */
+    private fun fallbackToSdrAfterVulkanFailure(
+        cfg: PlayerConfig,
+        url: String?,
+        posMs: Long,
+        wasPaused: Boolean,
+        wasRate: Float,
+        wasVolume: Int,
+        wasMuted: Boolean,
+        reason: String,
+    ): SdrFallbackOutcome {
+        if (synchronized(lifecycleLock) { released }) {
+            pendingTrackRestore.set(null)
+            _state.update { it.copy(buffering = false) }
+            return SdrFallbackOutcome.ABORTED
+        }
+        logger?.appEvent("engine", "HDR 直出失败, 自动降级 SDR(OpenGL) 重试: $reason", LogLevel.WARN)
+        suppressInitErrorState = true
+        val initialized = try {
+            init(cfg)
+            synchronized(lifecycleLock) { mpv != null }
+        } catch (e: Throwable) {
+            logger?.appEvent(
+                "engine",
+                "SDR 降级 init 异常: ${e.javaClass.simpleName}: ${e.message}",
+                LogLevel.WARN,
+            )
+            false
+        } finally {
+            suppressInitErrorState = false
+        }
+        if (!initialized) {
+            pendingTrackRestore.set(null)
+            if (synchronized(lifecycleLock) { released }) {
+                _state.update { it.copy(buffering = false) }
+                logger?.appEvent("engine", "SDR 降级因退出中止: $reason", LogLevel.INFO)
+                return SdrFallbackOutcome.ABORTED
+            }
+            logger?.appEvent("engine", "SDR 降级未建成实例: $reason", LogLevel.ERROR)
+            return SdrFallbackOutcome.FAILED
+        }
+        if (synchronized(lifecycleLock) { released }) {
+            _state.update { it.copy(buffering = false) }
+            destroy()
+            pendingTrackRestore.set(null)
+            return SdrFallbackOutcome.ABORTED
+        }
+        if (url != null) {
+            // isReinitRestore=true: 保留 pendingTrackRestore 快照供 FILE_LOADED 后重放手选轨道。
+            // 失败不发布中间 ERROR: 降级也失败时由调用方统一发布终态错误。
+            if (!loadIfActive(url, isReinitRestore = true, suppressFailureState = true)) {
+                reinitDone = true
+                val releasedAfterLoad = synchronized(lifecycleLock) { released }
+                destroy()
+                pendingTrackRestore.set(null)
+                _state.update { it.copy(buffering = false) }
+                if (releasedAfterLoad) {
+                    logger?.appEvent("engine", "SDR 降级加载因退出中止: $reason", LogLevel.INFO)
+                    return SdrFallbackOutcome.ABORTED
+                }
+                logger?.appEvent("engine", "SDR 降级恢复加载失败: $reason", LogLevel.ERROR)
+                return SdrFallbackOutcome.FAILED
+            }
+            // loadIfActive 会为"新文件"复位 reinitDone; 但降级后的当前文件仍是 HDR 直出目标且后端已回
+            // OpenGL, 不复位回 true 会在 FILE_LOADED/VIDEO_RECONFIG 时再次触发 Vulkan reinit, 失败后
+            // 降级→再触发形成循环。此处保持本次加载内不再尝试 Vulkan。
+            reinitDone = true
+            if (synchronized(lifecycleLock) { released }) {
+                _state.update { it.copy(buffering = false) }
+                destroy()
+                pendingTrackRestore.set(null)
+                return SdrFallbackOutcome.ABORTED
+            }
+            if (posMs > 500) seekTo(posMs)
+            if (wasPaused) pause() else play()
+            if (wasRate != 1f) setRate(wasRate)
+            if (wasVolume != 100) setVolume(wasVolume)
+            if (wasMuted) setMuted(true)
+        }
+        if (synchronized(lifecycleLock) { released }) {
+            _state.update { it.copy(buffering = false) }
+            destroy()
+            pendingTrackRestore.set(null)
+            logger?.appEvent("engine", "SDR 降级完成后退出中止: $reason", LogLevel.INFO)
+            return SdrFallbackOutcome.ABORTED
+        }
+        logger?.appEvent("engine", "已自动降级 SDR(OpenGL) 继续播放: $reason", LogLevel.INFO)
+        noticeChannel.trySend(
+            PlayerNotice(
+                id = noticeSequence.incrementAndGet(),
+                message = "HDR 模式切换失败，已自动改用 SDR 播放",
+            ),
+        )
+        return SdrFallbackOutcome.SUCCESS
     }
 
     /**
@@ -900,8 +1121,16 @@ class MpvPlayerEngine(
      *
      * @param isReinitRestore true=HDR reinit 恢复加载同一文件: 保留 pendingTrackRestore 快照供
      *        FILE_LOADED 后重放手选轨道(B1); false=新 load(含错误页重试), 连同快照一起清除。
+     * @param suppressFailureState true=HDR reinit/降级内部恢复加载: 失败只记入 [onFailureMessage],
+     *        不向 UI/状态机发布中间 ERROR; 由降级最终结果统一发布错误态。
+     * @param onFailureMessage 失败文案回调(在调用线程同步回调)。
      */
-    private fun loadIfActive(url: String, isReinitRestore: Boolean): Boolean {
+    private fun loadIfActive(
+        url: String,
+        isReinitRestore: Boolean,
+        suppressFailureState: Boolean = false,
+        onFailureMessage: ((String) -> Unit)? = null,
+    ): Boolean {
         // 凭据通过 init 时设的 http-header-fields 带入, mpv 直连 https(ffmpeg OpenSSL 后端)。
         val hadActiveFile = synchronized(lifecycleLock) {
             if (released) return false
@@ -923,25 +1152,35 @@ class MpvPlayerEngine(
         pickedSubtitleId = null
         pickedSubtitleMatch = null
         synchronized(externalSubsLock) { externalSubtitles.clear() }
-        if (!isReinitRestore) pendingTrackRestore = null
+        if (!isReinitRestore) pendingTrackRestore.set(null)
         val m = synchronized(lifecycleLock) { mpv }
         if (m == null) {
             // A-1: init 失败后引擎无 native 实例; 保留 cleanupFailedInitialization 发布的
             // "mpv init failed" 真实原因, 不覆盖成误导性的"播放内核已释放, 请退出重进"
             // (重进播放器会重建引擎并重新 init)。
             if (initFailed) {
+                val message = _state.value.error ?: "mpv init failed"
                 logLifecycleError("loadIfActive: init 已失败, 保留原错误文案")
                 // P3-7: onLoadStarted 已使 gate generation+1; 必须发布终态, 否则错误页重试的
                 // awaitCurrentLoadTerminal 永远等不到 READY/ERROR, 只能靠 30s 超时兜底把真实
                 // 原因覆盖成"加载超时"。action 为空保留原错误文案。
-                loadReadyGate.publishError {}
+                // HDR reinit/降级内部恢复加载(suppressFailureState)不发布中间 gate ERROR,
+                // 由最终降级结果统一发布, 避免续播等待被内部重试误判为终态失败。
+                onFailureMessage?.invoke(message)
+                if (!suppressFailureState) {
+                    loadReadyGate.publishError {}
+                }
                 return false
             }
             // P3①: reinit 中途 destroy 抛错等导致 mpv=null 时, 显式发布 ERROR 给用户可理解的反馈,
             // 而非静默 return false(旧行为: 错误页点重试无反应, 用户无从判断)。
-            loadReadyGate.publishError {
-                _state.update {
-                    it.copy(status = PlaybackStatus.ERROR, buffering = false, error = "播放内核已释放, 请退出重进")
+            val releasedMessage = "播放内核已释放, 请退出重进"
+            onFailureMessage?.invoke(releasedMessage)
+            if (!suppressFailureState) {
+                loadReadyGate.publishError {
+                    _state.update {
+                        it.copy(status = PlaybackStatus.ERROR, buffering = false, error = releasedMessage)
+                    }
                 }
             }
             logLifecycleError("loadIfActive: mpv 已释放, 发布 ERROR")
@@ -972,19 +1211,26 @@ class MpvPlayerEngine(
                 logger?.appEvent("engine", "重试加载被 HDR 切换接管, 由 reinit 重新加载", LogLevel.WARN)
                 true
             } else {
+                val message = "加载被播放器生命周期中断"
                 logger?.appEvent("engine", "加载被丢弃: 引擎生命周期冲突(reinit/释放中)", LogLevel.WARN)
-                loadReadyGate.publishError {
-                    _state.update {
-                        it.copy(status = PlaybackStatus.ERROR, buffering = false, error = "加载被播放器生命周期中断")
+                onFailureMessage?.invoke(message)
+                if (!suppressFailureState) {
+                    loadReadyGate.publishError {
+                        _state.update {
+                            it.copy(status = PlaybackStatus.ERROR, buffering = false, error = message)
+                        }
                     }
                 }
                 false
             }
         } catch (error: Throwable) {
             val playbackMessage = playbackLoadFailureMessage(error)
-            loadReadyGate.publishError {
-                _state.update {
-                    it.copy(status = PlaybackStatus.ERROR, buffering = false, error = playbackMessage)
+            onFailureMessage?.invoke(playbackMessage)
+            if (!suppressFailureState) {
+                loadReadyGate.publishError {
+                    _state.update {
+                        it.copy(status = PlaybackStatus.ERROR, buffering = false, error = playbackMessage)
+                    }
                 }
             }
             logger?.appEvent("engine", "加载命令失败: ${error.javaClass.simpleName}", LogLevel.ERROR)
@@ -1335,11 +1581,11 @@ class MpvPlayerEngine(
      * 字幕样式不在此重放: 初始样式属 init 事务(CR-009), 已随 reinit 的 init 应用。
      */
     private fun tryRestoreTracksFromSnapshot() {
-        val snapshot = pendingTrackRestore ?: return
+        val snapshot = pendingTrackRestore.get() ?: return
         // 恢复命令经 withActiveMpv 可能入进程级 FIFO 排队; 排队期间若已加载新文件(错误页重试),
         // 快照里的 aid/sid 会作用到错误文件——文件身份不符直接丢弃快照。
         if (snapshot.sourceUrl != currentUrl) {
-            pendingTrackRestore = null
+            clearTrackRestoreIfCurrent(snapshot)
             return
         }
         snapshot.attempts++
@@ -1413,7 +1659,18 @@ class MpvPlayerEngine(
                 }
             }
         }
-        if (snapshot.audioRestored && snapshot.subtitleRestored) pendingTrackRestore = null
+        if (snapshot.audioRestored && snapshot.subtitleRestored) clearTrackRestoreIfCurrent(snapshot)
+    }
+
+    /**
+     * 只清调用方手里那一个快照。
+     *
+     * 恢复流程跑在事件线程、不加锁；若期间又发生一次 reinit，`pendingTrackRestore` 已被替换成
+     * 新快照。读-比较-写必须原子：先读再写两步之间被抢占时，旧回调仍可能清掉新快照，
+     * 所以用 `compareAndSet` 而不是 `if (… === …) … = null`。
+     */
+    private fun clearTrackRestoreIfCurrent(snapshot: TrackRestoreSnapshot) {
+        pendingTrackRestore.compareAndSet(snapshot, null)
     }
 
     private fun updateHdrInfo() {
@@ -1645,14 +1902,8 @@ internal class MpvLoadReadyGate {
     }
 
     suspend fun awaitCurrentTerminal(): PlaybackStatus {
-        val current = state.value
-        val targetGeneration = if (current.generation > 0L) {
-            current.generation
-        } else {
-            state.first { it.generation > 0L }.generation
-        }
-        return state.first {
-            it.generation == targetGeneration && it.terminalStatus != null
-        }.terminalStatus!!
+        // 等待当前最新 load 代次的 READY/ERROR。HDR reinit/降级会用新一代 load 取代未终结的
+        // 内部恢复加载; 只匹配首代快照会在代次切换后永远等不到终态, 因此跟随 StateFlow 最新状态。
+        return state.first { it.generation > 0L && it.terminalStatus != null }.terminalStatus!!
     }
 }

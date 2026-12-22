@@ -273,6 +273,53 @@ class EpisodeProgressTest {
         }
     }
 
+    @Test
+    fun `主记录已完成但进度行缺失时重看入口仍继承完成态`() = runBlocking {
+        val directory = Files.createTempDirectory("unu-episode-missing-")
+        val databaseFile = directory.resolve("playback.db")
+        val dataSource = configuredDesktopDataSource(
+            SQLiteDataSource().apply { url = "jdbc:sqlite:${databaseFile.toAbsolutePath()}" },
+        )
+        val driver = dataSource.asJdbcDriver()
+        try {
+            UnuDatabase.Schema.create(driver)
+            val queries = UnuDatabase(driver).playbackQueries
+            val repo = PlaybackRecordRepositoryImpl(queries)
+            val mediaKey = "test:missing-progress"
+            repo.upsert(
+                buildRecord(
+                    mediaKey,
+                    positionMs = 95_000,
+                    lastPlayedAt = 1_000,
+                    tmdbId = 501L,
+                    seasonNumber = 1L,
+                    episodeNumber = 2L,
+                ).copy(is_completed = 1, sync_version = 1),
+            )
+            // 模拟旧库/历史异常: 主记录保持已完成, 但 EpisodeProgress 行缺失。
+            queries.episodeProgressDeleteByMediaKey(mediaKey)
+            assertNotNull(repo.getByMediaKey(mediaKey))
+            assertNull(repo.getEpisodeProgressByTriple(501L, 1L, 2L))
+
+            // 重看入口传 completed=0 且从 0 开始: 新插入的进度行也必须继承主记录完成态。
+            repo.upsertEntry(
+                buildRecord(
+                    mediaKey,
+                    positionMs = 0,
+                    lastPlayedAt = 2_000,
+                    tmdbId = 501L,
+                    seasonNumber = 1L,
+                    episodeNumber = 2L,
+                ),
+            )
+            val progress = assertNotNull(repo.getEpisodeProgressByTriple(501L, 1L, 2L))
+            assertEquals(1L, progress.is_completed, "进度行缺失重插时不得清除主记录完成态")
+        } finally {
+            runCatching { driver.close() }
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     /** 构造临时 DB + 仓库, 执行 [block] 后自动关闭 driver 和清理临时目录。 */
     private suspend fun withRepo(
         block: suspend (repo: PlaybackRecordRepositoryImpl, mediaKey: String) -> Unit,

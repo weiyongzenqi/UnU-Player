@@ -29,6 +29,7 @@ import io.github.weiyongzenqi.unuplayer.domain.SettingsRepository
 import io.github.weiyongzenqi.unuplayer.domain.WebDavConnection
 import io.github.weiyongzenqi.unuplayer.library.LibraryConfig
 import io.github.weiyongzenqi.unuplayer.library.PosterCache
+import io.github.weiyongzenqi.unuplayer.library.PosterCacheScope
 import io.github.weiyongzenqi.unuplayer.library.PosterWallScanCoordinator
 import io.github.weiyongzenqi.unuplayer.library.EpisodeThumbPositionMode
 import io.github.weiyongzenqi.unuplayer.library.PosterWallSort
@@ -66,11 +67,7 @@ actual fun PosterWallSettingsSlot(
 
     var libraries by remember { mutableStateOf(emptyList<LibraryConfig>()) }
     var blocked by remember { mutableStateOf(emptyList<ScrapedBlocked>()) }
-    var cacheSize by remember { mutableStateOf(0L) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var showClearCacheConfirm by remember { mutableStateOf(false) }
     var showClearIndexConfirm by remember { mutableStateOf(false) }
-    var pendingDeleteLibrary by remember { mutableStateOf<LibraryConfig?>(null) }
     var operationMessage by remember { mutableStateOf<String?>(null) }
 
     suspend fun loadBlocked(currentLibraries: List<LibraryConfig> = libraries): List<ScrapedBlocked> =
@@ -81,11 +78,10 @@ actual fun PosterWallSettingsSlot(
     LaunchedEffect(Unit) {
         runSuspendCatching {
             val loadedLibraries = scrapedRepo.listLibraries()
-            Triple(loadedLibraries, loadBlocked(loadedLibraries), PosterCache.get().sizeBytes())
-        }.onSuccess { (loadedLibraries, loadedBlocked, loadedCacheSize) ->
+            loadedLibraries to loadBlocked(loadedLibraries)
+        }.onSuccess { (loadedLibraries, loadedBlocked) ->
             libraries = loadedLibraries
             blocked = loadedBlocked
-            cacheSize = loadedCacheSize
         }.onFailure { error ->
             operationMessage = "加载海报墙设置失败：${error.message ?: error::class.simpleName}"
         }
@@ -120,26 +116,7 @@ actual fun PosterWallSettingsSlot(
             )
         }
 
-        var columnsPortrait by remember {
-            mutableFloatStateOf(settings.posterWallPosterColumnsPortrait.toFloat())
-        }
-        LaunchedEffect(settings.posterWallPosterColumnsPortrait) {
-            columnsPortrait = settings.posterWallPosterColumnsPortrait.toFloat()
-        }
-        SliderRow(
-            title = "竖屏列数",
-            valueText = "${settings.posterWallPosterColumnsPortrait}",
-            value = columnsPortrait,
-            onValueChange = { columnsPortrait = it },
-            onValueChangeFinished = {
-                scope.launch {
-                    repository.update { it.copy(posterWallPosterColumnsPortrait = columnsPortrait.toInt()) }
-                }
-            },
-            valueRange = 2f..5f,
-            steps = 2,
-        )
-
+        // 桌面番剧页固定使用横屏列数；竖屏列数仅 Android 消费，桌面不展示无效入口。
         var columnsLandscape by remember {
             mutableFloatStateOf(settings.posterWallPosterColumnsLandscape.toFloat())
         }
@@ -369,15 +346,11 @@ actual fun PosterWallSettingsSlot(
             },
         )
         Text(
-            "图片缓存占用 ${FileFormatUtil.formatSize(cacheSize)}",
+            "缓存占用与分类清理、刮削库与屏蔽管理已移到「其他」页。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
-        Button(
-            onClick = { showClearCacheConfirm = true },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("清理图片缓存") }
         Button(
             onClick = { showClearIndexConfirm = true },
             enabled = !isScanning,
@@ -392,7 +365,9 @@ actual fun PosterWallSettingsSlot(
                             return@launch
                         }
                         runSuspendCatching { scrapedRepo.checkpointTruncate() }
-                            .onSuccess { operationMessage = "数据库优化完成" }
+                            .onSuccess { ok ->
+                                operationMessage = if (ok) "数据库优化完成" else "数据库优化失败：数据库仍被占用"
+                            }
                             .onFailure { error ->
                                 operationMessage = "数据库优化失败：${error.message ?: error::class.simpleName}"
                             }
@@ -419,77 +394,12 @@ actual fun PosterWallSettingsSlot(
             )
         }
 
-        // === 刮削库管理 ===
-        SubsectionTitle("刮削库管理")
-        libraries.forEach { library ->
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                            "${library.name}（${librarySourceKindLabel(library.sourceKind)}）",
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = {
-                    scope.launch {
-                        repository.update { it.copy(posterWallDefaultLibraryId = library.id) }
-                    }
-                }) { Text("设默认") }
-                TextButton(
-                    onClick = { pendingDeleteLibrary = library },
-                    enabled = !isScanning,
-                ) { Text("删除") }
-            }
-        }
-        Button(
-            onClick = { showAddDialog = true },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        ) { Text("添加刮削库") }
-
-        LibraryTransferSection(
-            scrapedRepo = scrapedRepo,
-            webDavRepo = webDavRepo,
-            smbRepo = smbRepo,
-            scanCoordinator = scanCoordinator,
-            settings = settings,
+        Text(
+            "刮削库、导入导出、屏蔽管理与缓存清理已移到「其他」页。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
-
-        // === 屏蔽管理 ===
-        SubsectionTitle("屏蔽管理")
-        if (blocked.isEmpty()) {
-            Text(
-                "无屏蔽番剧",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        } else {
-            blocked.forEach { item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        item.title ?: item.show_path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\'),
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        scope.launch {
-                            runSuspendCatching { scrapedRepo.unblock(item.id) }
-                                .onSuccess {
-                                    blocked = loadBlocked()
-                                    operationMessage = "已解除屏蔽，下次扫描可重新收录"
-                                }
-                                .onFailure { error ->
-                                    operationMessage = "恢复失败：${error.message ?: error::class.simpleName}"
-                                }
-                        }
-                    }) { Text("恢复") }
-                }
-            }
-        }
 
         // === 功能介绍 ===
         SubsectionTitle("功能介绍")
@@ -498,65 +408,6 @@ actual fun PosterWallSettingsSlot(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-    }
-
-    if (showAddDialog) {
-        var webDavConnections by remember { mutableStateOf(emptyList<WebDavConnection>()) }
-        LaunchedEffect(Unit) { webDavConnections = webDavRepo.loadAll() }
-        AddLibraryDialog(
-            webDavConnections = webDavConnections,
-            onConfirm = { name, sourceKind, connectionId, localUri, rootPath, scanMode, anchorFilenames ->
-                scope.launch {
-                    runSuspendCatching {
-                        scrapedRepo.addLibrary(
-                            name = name,
-                            sourceKind = sourceKind,
-                            connectionId = connectionId,
-                            localUri = localUri,
-                            rootPath = rootPath,
-                            scanDepth = settings.posterWallScanDepth,
-                            scanMode = scanMode,
-                            anchorFilenames = anchorFilenames,
-                        )
-                        scrapedRepo.listLibraries()
-                    }.onSuccess { updatedLibraries ->
-                        libraries = updatedLibraries
-                        operationMessage = "刮削库已添加"
-                    }.onFailure { error ->
-                        operationMessage = "添加失败：${error.message ?: error::class.simpleName}"
-                    }
-                }
-                showAddDialog = false
-            },
-            onDismiss = { showAddDialog = false },
-        )
-    }
-
-    if (showClearCacheConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearCacheConfirm = false },
-            title = { Text("清理图片缓存") },
-            text = { Text("将删除所有已缓存的海报、背景和剧集缩略图，需要时会重新下载。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    showClearCacheConfirm = false
-                    scope.launch {
-                        runSuspendCatching {
-                            PosterCache.get().clear()
-                            PosterCache.get().sizeBytes()
-                        }.onSuccess { updatedCacheSize ->
-                            cacheSize = updatedCacheSize
-                            operationMessage = "图片缓存已清理"
-                        }.onFailure { error ->
-                            operationMessage = "清理失败：${error.message ?: error::class.simpleName}"
-                        }
-                    }
-                }) { Text("确认") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearCacheConfirm = false }) { Text("取消") }
-            },
         )
     }
 
@@ -577,11 +428,9 @@ actual fun PosterWallSettingsSlot(
                                     return@launch
                                 }
                                 runSuspendCatching {
-                                    PosterCache.get().clear()
+                                    PosterCache.get().clear(PosterCacheScope.ALL)
                                     scrapedRepo.deleteAllScrapedData()
-                                    PosterCache.get().sizeBytes()
-                                }.onSuccess { updatedCacheSize ->
-                                    cacheSize = updatedCacheSize
+                                }.onSuccess {
                                     operationMessage = "刮削数据已清空"
                                 }.onFailure { error ->
                                     operationMessage = "清空失败：${error.message ?: error::class.simpleName}"
@@ -597,51 +446,7 @@ actual fun PosterWallSettingsSlot(
         )
     }
 
-    pendingDeleteLibrary?.let { library ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteLibrary = null },
-            title = { Text("删除刮削库") },
-            text = { Text("确定删除「${library.name}」？番剧、季和剧集索引将一并删除，图片缓存也会同步清理。") },
-            confirmButton = {
-                TextButton(
-                    enabled = !isScanning,
-                    onClick = {
-                        if (!scanInProgressNow()) {
-                            pendingDeleteLibrary = null
-                            scope.launch {
-                                if (scanInProgressNow()) {
-                                    operationMessage = "扫描进行中，暂不能删除刮削库"
-                                    return@launch
-                                }
-                                runSuspendCatching {
-                                    val normal = scrapedRepo.listShows(library.id, settings.posterWallSortBy)
-                                    val hidden = scrapedRepo.listHidden(library.id)
-                                    (normal + hidden).distinctBy { it.id }.forEach { show ->
-                                        PosterCache.get().clearShow(show.cacheKey)
-                                    }
-                                    scrapedRepo.deleteLibrary(library.id)
-                                    if (settings.posterWallDefaultLibraryId == library.id) {
-                                        repository.update { it.copy(posterWallDefaultLibraryId = null) }
-                                    }
-                                    val updatedLibraries = scrapedRepo.listLibraries()
-                                    updatedLibraries to loadBlocked(updatedLibraries)
-                                }.onSuccess { (updatedLibraries, updatedBlocked) ->
-                                    libraries = updatedLibraries
-                                    blocked = updatedBlocked
-                                    operationMessage = "刮削库已删除"
-                                }.onFailure { error ->
-                                    operationMessage = "删除失败：${error.message ?: error::class.simpleName}"
-                                }
-                            }
-                        }
-                    },
-                ) { Text("删除") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteLibrary = null }) { Text("取消") }
-            },
-        )
-    }
+
 }
 
 private val DESKTOP_INTRO_TEXT = """

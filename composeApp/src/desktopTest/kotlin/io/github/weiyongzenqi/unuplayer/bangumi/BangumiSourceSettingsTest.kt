@@ -56,6 +56,17 @@ class BangumiSourceSettingsTest {
     }
 
     @Test
+    fun `损坏或缺失的自定义站点地址回退默认标识以便修复`() {
+        assertEquals("https://bgm.tv", recoverBangumiCustomSiteBaseUrl(""))
+        assertEquals("https://bgm.tv", recoverBangumiCustomSiteBaseUrl("http://insecure.example.test"))
+        assertEquals("https://bgm.tv", recoverBangumiCustomSiteBaseUrl("https://user:pass@mirror.example.test"))
+        assertEquals(
+            "https://mirror.example.test/prefix",
+            recoverBangumiCustomSiteBaseUrl("  https://mirror.example.test/prefix/ "),
+        )
+    }
+
+    @Test
     fun `头像允许白名单 HTTPS 主机的缓存参数但拒绝跨主机和不安全 URL`() {
         val hosts = setOf("lain.bgm.tv")
 
@@ -97,10 +108,8 @@ class BangumiSourceSettingsTest {
             gateway.imageBaseUrl + "/pic/cover/l/test.jpg?r=1",
             gateway.resolveImageUrl("//lain.bgm.tv/pic/cover/l/test.jpg?r=1"),
         )
-        assertEquals(
-            "https://cdn.example.test/poster.jpg",
-            gateway.resolveImageUrl("https://cdn.example.test/poster.jpg"),
-        )
+        assertNull(gateway.resolveImageUrl("https://cdn.example.test/poster.jpg"))
+        assertEquals("https://cdn.example.test/poster.jpg", official.resolveImageUrl("https://cdn.example.test/poster.jpg"))
     }
 
     private fun resolve(preset: BangumiSourcePreset): BangumiEndpointConfig = resolveBangumiEndpoints(

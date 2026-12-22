@@ -347,6 +347,33 @@ class PlaybackRecordRepositoryImpl internal constructor(
             }
         }
 
+    /**
+     * push 快照: 五个维度在同一个 SQLDelight 读事务里取齐, 保证不会读到"清空历史"事务的
+     * 中间态(epoch 已 +1、记录尚未删完)。事务外再持 [writeMutex]: 桌面每条事务都从
+     * SQLiteDataSource 取新连接, 与写路径并发时会在同一库文件上撞 SQLITE_BUSY。
+     */
+    override suspend fun readSyncSnapshot(): PlaybackSyncSnapshot =
+        writeMutex.withLock {
+            withContext(Dispatchers.IO) {
+                queries.transactionWithResult {
+                    PlaybackSyncSnapshot(
+                        records = queries.listAll().executeAsList(),
+                        episodeProgress = queries.episodeProgressListAll().executeAsList(),
+                        historyEpoch = queries.getPlaybackHistoryEpoch().executeAsOne(),
+                        recordDeletions = queries.listPlaybackRecordTombstones().executeAsList().map {
+                            PlaybackRecordDeletion(it.media_key, it.media_identity, it.deleted_at, it.sync_version)
+                        },
+                        progressDeletions = queries.listEpisodeProgressTombstones().executeAsList().map {
+                            EpisodeProgressDeletion(
+                                it.tmdb_id, it.season_number, it.episode_number,
+                                it.media_key, it.media_identity, it.deleted_at, it.sync_version,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
     override suspend fun applySyncMergeBatch(batch: PlaybackSyncMergeBatch): PlaybackSyncMergeResult =
         writeMutex.withLock {
             withContext(Dispatchers.IO) { queries.applyPlaybackSyncMergeBatch(batch, ::notifyChanged) }

@@ -55,8 +55,9 @@ class BangumiCatalogApi(
 
     override suspend fun getSubject(subjectId: Long): BangumiCandidate? {
         if (subjectId <= 0) return null
-        val body = gateway?.subject(subjectId, allowNotFound = true)
-            ?: executeJson(path = "/v0/subjects/$subjectId", allowNotFound = true) ?: return null
+        val body = if (gateway != null) gateway.subject(subjectId, allowNotFound = true)
+            else executeJson(path = "/v0/subjects/$subjectId", allowNotFound = true)
+        if (body == null) return null
         val subject = json.decodeFromString(BangumiSubjectDto.serializer(), body)
         return subject.takeIf { it.type == BANGUMI_ANIME_TYPE }
             ?.toCandidate(BangumiCandidateSource.ID_LOOKUP)

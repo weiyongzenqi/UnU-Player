@@ -69,6 +69,10 @@ fun validateBangumiCustomEndpoints(
     parseHttpsBaseUrl(value).errorMessage?.let { "$label：$it" }
 }
 
+/** 站点地址仅用于兼容 identity/来源标识且设置页不再提供编辑入口；旧数据损坏时回退默认值以允许修复。 */
+fun recoverBangumiCustomSiteBaseUrl(raw: String): String =
+    parseHttpsBaseUrl(raw).normalizedUrl ?: OFFICIAL_BANGUMI_ENDPOINTS.siteBaseUrl
+
 fun parseHttpsBaseUrl(value: String): BangumiBaseUrlValidation {
     val trimmed = value.trim()
     if (trimmed.isEmpty()) return BangumiBaseUrlValidation(errorMessage = "不能为空")
@@ -135,13 +139,14 @@ val OFFICIAL_BANGUMI_ENDPOINTS = BangumiEndpointConfig(
 )
 
 /** GATEWAY 预设: api/next 同走网关 base(路由由各 API 的中性路径区分), 图片走网关 /i 代理(单域名)。 */
-val GATEWAY_BANGUMI_ENDPOINTS = BangumiEndpointConfig(
-    preset = BangumiSourcePreset.GATEWAY,
-    siteBaseUrl = "https://bgm.tv",
-    apiBaseUrl = BangumiGatewayConfig.apiBaseUrl(),
-    nextApiBaseUrl = BangumiGatewayConfig.apiBaseUrl(),
-    imageBaseUrl = BangumiGatewayConfig.imageBaseUrl(),
-)
+val GATEWAY_BANGUMI_ENDPOINTS: BangumiEndpointConfig
+    get() = BangumiEndpointConfig(
+        preset = BangumiSourcePreset.GATEWAY,
+        siteBaseUrl = "https://bgm.tv",
+        apiBaseUrl = BangumiGatewayConfig.apiBaseUrl(),
+        nextApiBaseUrl = BangumiGatewayConfig.apiBaseUrl(),
+        imageBaseUrl = BangumiGatewayConfig.imageBaseUrl(),
+    )
 
 /** GATEWAY 预设注入中性路由端点(其余预设返回 null, 各 API 走官方路径)。 */
 fun BangumiEndpointConfig.gatewayEndpointOrNull(): BangumiGatewayEndpoint? =
@@ -150,21 +155,12 @@ fun BangumiEndpointConfig.gatewayEndpointOrNull(): BangumiGatewayEndpoint? =
 /**
  * 兼容旧 `/cal` 缓存中的 lain 图片地址。Gateway 预设下改写到带鉴权的 `/i`，
  * 官方预设下至少把旧 http 地址升级为 https。
+ *
+ * @param ddGateway 弹弹 CDN 图片是否也走网关 `/asset/dd`；显示与下载必须传同一个
+ * `SettingsState.dandanplayUseProxy`，默认 true 只用于纯 Bangumi 调用方。
  */
-fun BangumiEndpointConfig.resolveImageUrl(value: String?): String? {
-    val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val normalized = if (raw.startsWith("//")) "https:$raw" else raw
-    val parsed = runCatching { Url(normalized) }.getOrNull() ?: return normalized
-    if (parsed.host.lowercase() != "lain.bgm.tv") return normalized
-    val suffix = buildString {
-        append(parsed.encodedPath)
-        if (parsed.encodedQuery.isNotEmpty()) append('?').append(parsed.encodedQuery)
-    }
-    return when (preset) {
-        BangumiSourcePreset.GATEWAY -> imageBaseUrl.trimEnd('/') + suffix
-        else -> "https://lain.bgm.tv$suffix"
-    }
-}
+fun BangumiEndpointConfig.resolveImageUrl(value: String?, ddGateway: Boolean = true): String? =
+    publicImageUrl(value, this, ddGateway)
 
 private const val MAX_BANGUMI_BASE_URL_LENGTH = 512
 private const val MAX_BANGUMI_AVATAR_URL_LENGTH = 1024

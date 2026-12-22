@@ -70,14 +70,36 @@ actual fun LogSettingsSlot(repository: SettingsRepository) {
     // 开关
     SwitchRow(
         title = "启用日志",
-        subtitle = "默认关闭。开启后把播放日志输出到选定目录(便于排查问题)",
+        subtitle = "默认关闭。开启前需先选择可写输出目录；开启后把播放日志输出到该目录(便于排查问题)",
         checked = state.enableLogs,
         onCheckedChange = { v ->
-            scope.launch { repository.update { it.copy(enableLogs = v) } }
+            val blockedMessage = logEnableGateMessage(v, state.logDirUri)
+            if (blockedMessage != null) {
+                dirErrorMessage = blockedMessage
+            } else {
+                if (!v) dirErrorMessage = null
+                scope.launch { repository.update { it.copy(enableLogs = v) } }
+            }
         },
     )
+    dirErrorMessage?.let { message ->
+        Text(
+            message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+    }
 
     if (state.enableLogs) {
+        logMissingDirectoryWarning(state.logDirUri)?.let { message ->
+            Text(
+                message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
         // 内核日志级别(mpv)
         SubsectionTitle("内核日志级别(mpv)")
         val levelOptions = listOf(
@@ -116,36 +138,28 @@ actual fun LogSettingsSlot(repository: SettingsRepository) {
                 },
             )
         }
+    }
 
-        // 输出目录
-        SubsectionTitle("输出目录")
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-            val dirDisplay = state.logDirUri?.let {
-                runCatching { Uri.parse(it).lastPathSegment ?: it }.getOrDefault(it)
-            } ?: "未选择"
-            Text(
-                "当前: $dirDisplay",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            Button(onClick = { pickDirLauncher.launch(null) }) {
-                Text("选择目录")
-            }
-            dirErrorMessage?.let { message ->
-                Text(
-                    message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            }
-            Text(
-                "日志文件: unu-app-YYYY-MM-DD.txt(程序日志) + unu-mpv-YYYY-MM-DD.txt(内核日志), 按日期追加写入",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                modifier = Modifier.padding(top = 8.dp),
-            )
+    // 输出目录不随开关隐藏：默认关闭且未选目录时，必须先能从这里选择目录才能满足开启门禁。
+    SubsectionTitle("输出目录")
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        val dirDisplay = state.logDirUri?.let {
+            runCatching { Uri.parse(it).lastPathSegment ?: it }.getOrDefault(it)
+        } ?: "未选择"
+        Text(
+            "当前: $dirDisplay",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        Button(onClick = { pickDirLauncher.launch(null) }) {
+            Text("选择目录")
         }
+        Text(
+            "日志文件: unu-app-YYYY-MM-DD.txt(程序日志) + unu-mpv-YYYY-MM-DD.txt(内核日志), 按日期追加写入",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 }

@@ -33,6 +33,10 @@ import io.github.weiyongzenqi.unuplayer.library.ScanMode
 @Composable
 fun EditLibraryDialog(
     library: LibraryConfig,
+    /** 保存中: 禁用确定/取消, 由调用方在成功后关闭对话框。 */
+    busy: Boolean = false,
+    /** 上次保存失败原因; 非空时显示在对话框内并保留输入。 */
+    errorMessage: String? = null,
     onConfirm: (name: String, rootPath: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -43,7 +47,7 @@ fun EditLibraryDialog(
     val canConfirm = name.isNotBlank() && (name != library.name || rootPath != library.rootPath)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("编辑刮削库") },
         text = {
             Column {
@@ -94,16 +98,24 @@ fun EditLibraryDialog(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     )
                 }
+                errorMessage?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = canConfirm,
+                enabled = canConfirm && !busy,
                 onClick = { onConfirm(name.trim(), rootPath.trim().ifBlank { library.rootPath }) },
-            ) { Text("保存") }
+            ) { Text(if (busy) "正在保存…" else "保存") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
         },
     )
 }

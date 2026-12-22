@@ -122,11 +122,14 @@ class PlaybackSyncCoordinator(
      */
     suspend fun push(): PlaybackSyncResult {
         val deviceId = deviceIdProvider()
-        val records = repository.listAll()
-        val progress = repository.listAllEpisodeProgress()
-        val historyEpoch = repository.getPlaybackHistoryEpoch()
-        val recordDeletions = repository.listPlaybackRecordDeletions()
-        val progressDeletions = repository.listEpisodeProgressDeletions()
+        // 单事务快照: 分开读时 epoch / 记录 / 墓碑可能来自不同时点, 一旦中间夹进
+        // "清空历史"(epoch+1 + 删表), 上传的就是"新 epoch + 旧记录", 对端会回灌已删进度。
+        val snapshot = repository.readSyncSnapshot()
+        val records = snapshot.records
+        val progress = snapshot.episodeProgress
+        val historyEpoch = snapshot.historyEpoch
+        val recordDeletions = snapshot.recordDeletions
+        val progressDeletions = snapshot.progressDeletions
         val scheduleWatches = scheduleRepository?.listScheduleWatches().orEmpty()
         val scheduleWatchDeletions = scheduleRepository?.listScheduleWatchDeletions().orEmpty()
 

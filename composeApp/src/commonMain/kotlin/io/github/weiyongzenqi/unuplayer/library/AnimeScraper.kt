@@ -18,7 +18,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -363,14 +365,25 @@ class AnimeScraper(
                     }
                     if (earlyBangumiResult.getOrNull() is AutoScrapeOutcome.Done) {
                         dandanDeferred.cancelAndJoin()
+                        // 早期路径已完成 TMDB 定位；取消可能仍在按文件夹旧标题搜/回退的初始请求，
+                        // 避免旧标题请求排在规范标题之后发出或占用 1.05s 请求间隔。
+                        tmdbDeferred.cancel()
                         return@coroutineScope Triple(
                             bangumiSearch,
                             DandanLookup(emptyList(), emptyList()),
-                            tmdbDeferred.await(),
+                            Result.success(emptyList<TmdbTvCandidate>()),
                         )
                     }
                 }
-                val tmdbSearch = tmdbDeferred.await()
+                val tmdbSearch = if (tmdbDeferred.isCancelled) {
+                    // scrapeByBangumi 在规范标题与旧预载不一致时已主动取消旧搜索；
+                    // 非 Done 路径（Partial/确认等）不能再 await 这个已取消的 Deferred，
+                    // 否则会把可重试结果误升级成取消。仍须把调用方自身的取消向上传播。
+                    currentCoroutineContext().ensureActive()
+                    Result.success(emptyList())
+                } else {
+                    tmdbDeferred.await()
+                }
                 Triple(bangumiSearch, dandanDeferred.await(), tmdbSearch)
             }
             val bangumiCandidates = bangumiResult.getOrDefault(emptyList())
@@ -1668,6 +1681,11 @@ class AnimeScraper(
             ?: primaryDetail.originalTitle?.takeIf { it.isNotBlank() }
             ?: titleHint
         val preloadMatchesResolvedHint = cleanTmdbSearchKeyword(tmdbTitleHint) == cleanTmdbSearchKeyword(titleHint)
+        if (!preloadMatchesResolvedHint) {
+            // 旧标题预载与规范标题不一致：先取消旧请求及其语言回退等待，再开始规范标题搜索，
+            // 避免旧查询在 1.05 秒请求间隔门后于规范标题重新发出。
+            tmdbCandidatesDeferred?.cancel()
+        }
         val tmdbEnrichment = enrichWithTmdb(
             library = library,
             showPath = showPath,

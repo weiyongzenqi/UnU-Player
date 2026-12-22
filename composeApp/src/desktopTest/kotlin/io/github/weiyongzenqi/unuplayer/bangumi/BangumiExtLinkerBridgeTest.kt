@@ -4,12 +4,41 @@ import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
 import java.util.concurrent.Executors
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class BangumiExtLinkerBridgeTest {
+    @Test
+    fun `默认映射请求只到网关且携带鉴权并缓存结果`() = runBlocking {
+        var calls = 0
+        val client = io.ktor.client.HttpClient(io.ktor.client.engine.okhttp.OkHttp) {
+            engine {
+                config {
+                    addInterceptor { chain ->
+                        val request = chain.request()
+                        calls++
+                        assertEquals(BangumiGatewayConfig.apiBaseUrl().trimEnd('/') + "/linker", request.url.toString())
+                        assertTrue(!request.header("X-API-Key").isNullOrBlank())
+                        okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                            .code(200).message("OK")
+                            .body("[{\"bgm_id\":3,\"tmdb_id\":\"tv/1/season/1\"}]".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                }
+            }
+        }
+        try {
+            val bridge = BangumiExtLinkerBridge(httpClient = client, cache = BangumiExtLinkerCache())
+            assertEquals(listOf(3L), bridge.find(1, 1).map { it.subjectId })
+            assertEquals(listOf(3L), bridge.find(1, 1).map { it.subjectId })
+            assertEquals(1, calls)
+        } finally { client.close() }
+    }
+
     @Test
     fun `优先返回季度精确映射并保留系列级回退`() = runBlocking {
         val body = """[

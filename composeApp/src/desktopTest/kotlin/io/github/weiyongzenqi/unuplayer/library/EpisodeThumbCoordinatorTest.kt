@@ -436,7 +436,9 @@ class EpisodeThumbCoordinatorTest {
         override suspend fun deleteAllScrapedData() = TODO("未用于本测试")
         override suspend fun countShows(libraryId: Long): Int = TODO("未用于本测试")
         override suspend fun countEpisodes(libraryId: Long): Int = TODO("未用于本测试")
-        override suspend fun checkpointTruncate() = TODO("未用于本测试")
+        // 扫描协调器会在收尾时调用一次 WAL 截断；这里如实返回"未截断"，避免将来被调用时
+        // 以未实现异常炸掉测试。
+        override suspend fun checkpointTruncate(): Boolean = false
         override suspend fun updateOnlineMetaLocalPoster(libraryId: Long, showPath: String, seasonNumber: Int, localPosterPath: String?) = TODO("未用于本测试")
         override suspend fun listOnlineMetaByLibrary(libraryId: Long): List<ScrapedOnlineMeta> = TODO("未用于本测试")
         override suspend fun listBangumiSeasonLinksByLibrary(libraryId: Long): List<BangumiSeasonLink> = TODO("未用于本测试")

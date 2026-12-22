@@ -6,8 +6,12 @@ import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.github.weiyongzenqi.unuplayer.playback.EpisodeProgress
+import io.github.weiyongzenqi.unuplayer.playback.EpisodeProgressDeletion
 import io.github.weiyongzenqi.unuplayer.playback.PlaybackRecord
+import io.github.weiyongzenqi.unuplayer.playback.PlaybackRecordDeletion
+import io.github.weiyongzenqi.unuplayer.playback.PlaybackRecordRepository
 import io.github.weiyongzenqi.unuplayer.playback.PlaybackRecordRepositoryImpl
+import io.github.weiyongzenqi.unuplayer.playback.PlaybackSyncSnapshot
 import io.github.weiyongzenqi.unuplayer.playback.UnuDatabase
 import io.github.weiyongzenqi.unuplayer.playback.configuredDesktopDataSource
 import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepositoryImpl
@@ -441,6 +445,52 @@ class PlaybackSyncCoordinatorTest {
 
             // 断言 records 不含 D
             assertTrue(payload.records.none { it.media_key == "media-key-D" }, "position=0 未完成记录不应被 push")
+        }
+    }
+
+    @Test
+    fun `push 只读取单事务快照 不逐项读同步状态`() = runBlocking {
+        withSyncTestEnv { client, repo, server ->
+            repo.upsert(buildRecord("snapshot-only", positionMs = 9_000, syncVersion = 4))
+
+            // 逐项读全部抛错: push 若仍在分开读, 这里会直接失败而不是上传。
+            // 快照只给 epoch, 用来验证上报的 epoch 确实来自 readSyncSnapshot。
+            val snapshotOnlyRepo = object : PlaybackRecordRepository by repo {
+                override suspend fun readSyncSnapshot(): PlaybackSyncSnapshot =
+                    PlaybackSyncSnapshot(historyEpoch = 77L)
+
+                override suspend fun listAll(): List<PlaybackRecord> =
+                    error("push 不应再逐项读 listAll")
+
+                override suspend fun listAllEpisodeProgress(): List<EpisodeProgress> =
+                    error("push 不应再逐项读 listAllEpisodeProgress")
+
+                override suspend fun getPlaybackHistoryEpoch(): Long =
+                    error("push 不应再逐项读 getPlaybackHistoryEpoch")
+
+                override suspend fun listPlaybackRecordDeletions(): List<PlaybackRecordDeletion> =
+                    error("push 不应再逐项读 listPlaybackRecordDeletions")
+
+                override suspend fun listEpisodeProgressDeletions(): List<EpisodeProgressDeletion> =
+                    error("push 不应再逐项读 listEpisodeProgressDeletions")
+            }
+
+            val coordinator = PlaybackSyncCoordinator(
+                repository = snapshotOnlyRepo,
+                client = client,
+                deviceIdProvider = { "device-test" },
+            )
+            val pushResult = coordinator.push()
+            assertTrue(pushResult.success, "快照读应让 push 成功: ${pushResult.error}")
+
+            val storedBytes = server.dataStore["/.unuplayer/playback/v2/device-test.json.gz"]
+            assertNotNull(storedBytes)
+            val payload = playbackSyncJson.decodeFromString(
+                PlaybackSyncPayload.serializer(),
+                gzipDecompress(storedBytes),
+            )
+            assertEquals(77L, payload.historyEpoch, "上传的 epoch 必须来自快照")
+            assertTrue(payload.records.isEmpty(), "快照为空时不得夹带数据库里的现存记录")
         }
     }
 

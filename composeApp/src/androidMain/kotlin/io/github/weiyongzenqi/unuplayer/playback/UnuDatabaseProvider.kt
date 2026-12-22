@@ -123,22 +123,12 @@ object UnuDatabaseProvider {
 
     /**
      * 截断 WAL 文件(PRAGMA wal_checkpoint(TRUNCATE)): 把 wal 内容并回主库并截断 wal 文件到最小。
-     * 扫描完成/App 启动/设置页"优化数据库"调用。driver 未初始化时 no-op。
-     * runCatching 防 TRUNCATE 在无活动连接时偶发的异常, 不影响主流程。
+     * 扫描完成/App 启动/设置页"优化数据库"调用。
+     *
+     * 返回是否真的截断成功：`wal_checkpoint` 在库被占用时**不抛异常**，而是返回 busy=1 并把
+     * 截断推迟；只捕获异常会让调用方把"什么都没做"报成成功。driver 未初始化同样返回 false。
      */
-    fun checkpointTruncate() {
-        runCatching {
-            // wal_checkpoint(TRUNCATE) 返回行(busy/log/checkpointed), 用 executeQuery 消费;
-            // execute/execSQL 对返回值语句会报错。
-            driver?.executeQuery(
-                null,
-                "PRAGMA wal_checkpoint(TRUNCATE)",
-                { app.cash.sqldelight.db.QueryResult.Unit },
-                0,
-                null,
-            )
-        }
-    }
+    fun checkpointTruncate(): Boolean = driver?.let(::truncateWalCheckpoint) ?: false
 }
 
 /** 文件事务保持旧库到位置 commit 成功之后；任何失败只清理本轮 .part。 */
@@ -330,6 +320,32 @@ private object UnuSqliteCallback : AndroidSqliteDriver.Callback(UnuDatabase.Sche
             )""".trimIndent()
         )
         db.execSQL("INSERT OR IGNORE INTO PlaybackSyncState(singleton_id, history_epoch) VALUES (1, 0)")
+        // 旧库补齐: 主记录已完成的剧集若缺少 EpisodeProgress 行, 按主记录回填(不复活已删除的 tombstone)。
+        if (androidTableExists(db, "PlaybackRecord")) {
+            db.execSQL(
+                """INSERT OR IGNORE INTO EpisodeProgress(
+                    tmdb_id, season_number, episode_number, media_key,
+                    position_ms, duration_ms, watch_progress, is_completed,
+                    last_played_at, sync_status, sync_version
+                )
+                SELECT p.tmdb_id, p.season_number, p.episode_number, p.media_key,
+                       p.position_ms, p.duration_ms, p.watch_progress, 1,
+                       -- 不复制主记录版本: EpisodeProgress 版本独立递增, 回填使用 0 基线避免压过远端更新进度/墓碑。
+                       p.last_played_at, p.sync_status, 0
+                FROM PlaybackRecord p
+                WHERE p.is_completed = 1
+                  AND p.tmdb_id IS NOT NULL
+                  AND p.season_number IS NOT NULL
+                  AND p.episode_number IS NOT NULL
+                  AND p.episode_number > 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM EpisodeProgressTombstone t
+                      WHERE t.tmdb_id = p.tmdb_id
+                        AND t.season_number = p.season_number
+                        AND t.episode_number = p.episode_number
+                  )""".trimIndent()
+            )
+        }
         sanitizePlaybackState(db, System.currentTimeMillis().coerceAtLeast(0L))
         // 本部专属设置覆盖表(老库幂等补; 新库经 scraped.sq Schema.create 已建)
         db.execSQL(

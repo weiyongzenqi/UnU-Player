@@ -113,6 +113,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -171,6 +172,7 @@ import io.github.weiyongzenqi.unuplayer.danmaku.source.remoteHashForUrl
 import io.github.weiyongzenqi.unuplayer.domain.EpisodeNumberExtractor
 import io.github.weiyongzenqi.unuplayer.domain.PlaybackEndBehavior
 import io.github.weiyongzenqi.unuplayer.core.player.PlayerConfig
+import io.github.weiyongzenqi.unuplayer.core.player.PlayerNotice
 import io.github.weiyongzenqi.unuplayer.core.player.PlaybackStatus
 import io.github.weiyongzenqi.unuplayer.core.player.isTerminalPlaybackState
 import io.github.weiyongzenqi.unuplayer.core.player.shouldPersistPeriodicPlayback
@@ -1151,11 +1153,36 @@ fun PlayerScreen(
     var danmakuEntries by remember { mutableStateOf<List<DanmakuEntry>>(emptyList()) }
     // 匹配方式气泡提醒(开启时, 每次匹配到弹幕弹 2s 小气泡显示匹配方式)
     var matchToast by remember { mutableStateOf<String?>(null) }
+    // 引擎一次性提示(例如 HDR 直出失败已自动降级 SDR): 独立于匹配气泡, 停留更久(3.5s)。
+    var playerNotice by remember { mutableStateOf<PlayerNotice?>(null) }
+    LaunchedEffect(engine) {
+        engine.notices.collect { notice -> playerNotice = notice }
+    }
+    LaunchedEffect(playerNotice?.id) {
+        if (playerNotice != null) {
+            kotlinx.coroutines.delay(3500)
+            playerNotice = null
+        }
+    }
     var screenshotInProgress by remember { mutableStateOf(false) }
     var videoSurfaceView by remember { mutableStateOf<SurfaceView?>(null) }
     var episodeDescriptionExpanded by remember(animeContext?.episodeDescription) { mutableStateOf(false) }
     // 手动匹配弹幕对话框(弹幕页按钮 或 自动匹配失败时主动触发)
     var showManualMatchDialog by remember { mutableStateOf(false) }
+    var manualMatchFetchJob by remember(playUrl) { mutableStateOf<Job?>(null) }
+    DisposableEffect(playUrl) {
+        onDispose {
+            manualMatchFetchJob?.cancel()
+            manualMatchFetchJob = null
+        }
+    }
+    LaunchedEffect(recognizeAnime) {
+        if (!recognizeAnime) {
+            showManualMatchDialog = false
+            manualMatchFetchJob?.cancel()
+            manualMatchFetchJob = null
+        }
+    }
     LaunchedEffect(matchToast) {
         if (matchToast != null) { kotlinx.coroutines.delay(2000); matchToast = null }
     }
@@ -1166,7 +1193,8 @@ fun PlayerScreen(
     // - playbackLoadGeneration 入 key(A-06): 错误页重试递增 generation 重启播放记录/外挂字幕流程, 弹幕随之重启;
     //   否则首次加载 ERROR 后点重试, 弹幕整场不加载。
     // effect 内的 danmakuEntries.isNotEmpty() 守卫保证重跑无重复加载副作用, 每个 playUrl 实质只加载一次。
-    LaunchedEffect(playUrl, danmakuConfig.enabled, playbackLoadGeneration) {
+    // - recognizeAnime 入 key: 关闭时取消正在等待就绪/匹配中的协程并跳过; 关闭期间进播放器再开启也重启加载。
+    LaunchedEffect(playUrl, danmakuConfig.enabled, playbackLoadGeneration, recognizeAnime) {
         if (!recognizeAnime || !danmakuConfig.enabled) return@LaunchedEffect
         if (danmakuEntries.isNotEmpty()) return@LaunchedEffect  // 已加载, 不重复
         val api = dandanplayApi ?: return@LaunchedEffect  // 凭证空 -> api null -> 不加载
@@ -2150,10 +2178,10 @@ fun PlayerScreen(
                 onDanmakuConfigChange = onDanmakuConfigChange,
                 danmakuShowMatchToast = danmakuShowMatchToast,
                 onDanmakuMatchToastChange = onDanmakuMatchToastChange,
-                danmakuApiReady = dandanplayApi != null,
+                danmakuApiReady = dandanplayApi != null && recognizeAnime,
                 onManualMatch = {
                     showSettingsSheet = false
-                    showManualMatchDialog = true
+                    if (recognizeAnime) showManualMatchDialog = true
                 },
             )
         }
@@ -2229,7 +2257,7 @@ fun PlayerScreen(
         }
 
         // 手动匹配弹幕对话框(弹幕设置 Sheet 的"手动匹配弹幕"按钮触发)
-        if (showManualMatchDialog && dandanplayApi != null) {
+        if (showManualMatchDialog && dandanplayApi != null && recognizeAnime) {
             val api = dandanplayApi  // 守卫已确保非空, 赋局部 val 供 lambda 内用(避 smart cast 不跨非 inline lambda)
             val initialKeyword = remember(mediaIdentityUrl, playTitle, playSourceKind, animeContext?.seriesTitle) {
                 val matchPath = if (playSourceKind == MediaSourceKind.SMB) {
@@ -2250,12 +2278,15 @@ fun PlayerScreen(
                 onConfirm = { sel ->
                     showManualMatchDialog = false
                     val targetUrl = playUrl  // 捕获当前 url, 回调时对比守卫(视频切走不加载)
-                    scope.launch {
+                    manualMatchFetchJob?.cancel()
+                    manualMatchFetchJob = scope.launch {
+                        if (!recognizeAnimeState.value) return@launch
                         val entries = withContext(Dispatchers.IO) {
+                            if (!recognizeAnimeState.value) return@withContext emptyList()
                             runSuspendCatching { DandanplaySourceProvider(api).fetch(sel.episodeId) }
                                 .getOrElse { emptyList() }
                         }
-                        if (playUrl == targetUrl) {
+                        if (playUrl == targetUrl && recognizeAnimeState.value) {
                             danmakuEntries = entries
                             currentEpisodeTitle = sel.episodeTitle
                             val stableRemoteKey = when {
@@ -2269,6 +2300,7 @@ fun PlayerScreen(
                             } else {
                                 null
                             }
+                            if (!recognizeAnimeState.value) return@launch
                             val cacheKey = danmakuManualCacheKey(
                                 isMediaServer = mediaServerPlayback != null,
                                 recordKey = recordKey,
@@ -2288,19 +2320,23 @@ fun PlayerScreen(
                                     ),
                                 )
                             }
+                            if (!recognizeAnimeState.value) return@launch
                             // B11: 与初始 upsert 同一序列化记录队列, 避免陈旧快照整行 upsert 擦除手动匹配。
                             runSuspendCatching {
                                 AndroidPlayerLifecycleTasks.runSerialized(appLogger, "写手动匹配记录") {
-                                    recordRepo.updateDanmaku(
-                                        recordKey,
-                                        sel.episodeId,
-                                        sel.animeId,
-                                        sel.animeTitle,
-                                        sel.episodeTitle,
-                                        io.github.weiyongzenqi.unuplayer.danmaku.source.DanmakuMatchMethod.MANUAL.name,
-                                    )
+                                    if (recognizeAnimeState.value) {
+                                        recordRepo.updateDanmaku(
+                                            recordKey,
+                                            sel.episodeId,
+                                            sel.animeId,
+                                            sel.animeTitle,
+                                            sel.episodeTitle,
+                                            io.github.weiyongzenqi.unuplayer.danmaku.source.DanmakuMatchMethod.MANUAL.name,
+                                        )
+                                    }
                                 }
                             }
+                            if (!recognizeAnimeState.value) return@launch
                             if (danmakuShowMatchToast) matchToast = "弹幕匹配方式：手动匹配（${sel.animeTitle}）"
                             appLogger?.appEvent("danmaku", "手动匹配成功 episodeId=${sel.episodeId} 番=${sel.animeTitle}", LogLevel.INFO)
                         }
@@ -2330,6 +2366,15 @@ fun PlayerScreen(
             GestureHint(
                 text = toast,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp).widthIn(max = 340.dp),
+            )
+        }
+        // 引擎一次性提示(如 HDR 直出失败自动降级 SDR): 与匹配气泡同屏时下移避免重叠。
+        playerNotice?.let { notice ->
+            GestureHint(
+                text = notice.message,
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .padding(top = if (matchToast != null) 96.dp else 48.dp)
+                    .widthIn(max = 340.dp),
             )
         }
         if (longPressActive) {

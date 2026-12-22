@@ -92,6 +92,10 @@ internal fun librarySourceKindLabel(sourceKind: MediaSourceKind): String = when 
 fun AddLibraryDialog(
     webDavConnections: List<WebDavConnection>,
     smbConnections: List<SmbConnection> = emptyList(),
+    /** 提交中: 禁用确定/取消, 避免重复写入; 由调用方在成功关闭前恢复。 */
+    busy: Boolean = false,
+    /** 上次提交失败原因; 非空时在对话框内显示, 对话框保持打开、输入保留。 */
+    errorMessage: String? = null,
     onConfirm: (name: String, sourceKind: MediaSourceKind, connectionId: String?, localUri: String?, rootPath: String, scanMode: ScanMode, anchorFilenames: List<String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -117,7 +121,7 @@ fun AddLibraryDialog(
     } == true
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("添加刮削库") },
         text = {
             Column {
@@ -210,11 +214,19 @@ fun AddLibraryDialog(
                         )
                     }
                 }
+                errorMessage?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = canConfirm,
+                enabled = canConfirm && !busy,
                 onClick = {
                     val anchors = anchorInput.split(",").map { it.trim() }.filter { it.isNotBlank() }
                     val source = selectedSource ?: return@TextButton
@@ -233,10 +245,10 @@ fun AddLibraryDialog(
                         onConfirm(name.trim(), MediaSourceKind.LOCAL, null, uri, uri, scanMode, anchors)
                     }
                 },
-            ) { Text("确定") }
+            ) { Text(if (busy) "正在添加…" else "确定") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
         },
     )
 }

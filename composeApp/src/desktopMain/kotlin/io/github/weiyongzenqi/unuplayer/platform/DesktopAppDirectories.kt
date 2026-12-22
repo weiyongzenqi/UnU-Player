@@ -56,6 +56,21 @@ object DesktopAppDirectories {
         .normalize()
 
     /**
+     * 只建目录并预设 native 临时目录属性，**不做清理**。
+     *
+     * 必须在进程最早期（`main()` 第一行、任何 JNA 类被加载前）调用：单实例互斥量用的是
+     * `Kernel32.INSTANCE`，一旦先碰到它，JNA 就会把 `jnidispatch.dll` 解到未设置的
+     * `java.io.tmpdir`（Windows 上是 C 盘 %TEMP%），与本项目"不写 C 盘"的约束冲突。
+     * 清理旧文件仍留在取得互斥量之后的 [configureNativeTempDirectories]，否则第二个实例
+     * 会把正在运行的实例的临时文件删掉。
+     */
+    fun presetNativeTempDirectories() = synchronized(this) {
+        Files.createDirectories(jnaTempDirectory)
+        Files.createDirectories(sqliteTempDirectory)
+        applyNativeTempProperties()
+    }
+
+    /**
      * 在 JNA 与 SQLite 首次初始化前固定其 native 临时目录。
      * 尊重用户显式设置，不修改全局 java.io.tmpdir。
      */
@@ -64,6 +79,10 @@ object DesktopAppDirectories {
         Files.createDirectories(sqliteTempDirectory)
         clearOwnedNativeTempFiles(jnaTempDirectory)
         clearOwnedNativeTempFiles(sqliteTempDirectory)
+        applyNativeTempProperties()
+    }
+
+    private fun applyNativeTempProperties() {
         if (System.getProperty("jna.tmpdir") == null) {
             System.setProperty("jna.tmpdir", jnaTempDirectory.toString())
         }

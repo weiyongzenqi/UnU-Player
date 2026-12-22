@@ -5,8 +5,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,7 +38,7 @@ class SettingsRepositoryImplTest {
             repository.awaitLoaded()
 
             assertEquals(1, storage.snapshotReadCount)
-            assertEquals(1, storage.fieldReadCount, "仅弹弹 AppSecret 保持独立存储读取，普通设置不得逐字段读取")
+            assertEquals(2, storage.fieldReadCount, "弹弹 AppSecret 与网关密钥独立读取，普通设置不得逐字段读取")
             assertFalse(repository.state.value.darkTheme)
             assertEquals(64, repository.state.value.cacheSize)
         } finally {
@@ -45,24 +47,72 @@ class SettingsRepositoryImplTest {
     }
 
     @Test
-    fun `TMDB 和 BGM 快速匹配缺失时默认开启但显式关闭保持关闭`() = runBlocking {
+    fun `已移除的预留匹配设置不再读取或写回`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val defaults = repository(InMemoryStorage(), scope)
-            defaults.awaitLoaded()
-            assertTrue(defaults.state.value.bgmIdQuickMatch)
+            val storage = InMemoryStorage()
+            val repository = repository(storage, scope)
+            repository.awaitLoaded()
 
-            val stored = repository(
-                InMemoryStorage(
-                    initialValues = mapOf(
-                        "tmdbIdQuickMatch" to false,
-                        "bgmIdQuickMatch" to false,
-                    ),
-                ),
-                scope,
-            )
-            stored.awaitLoaded()
-            assertFalse(stored.state.value.bgmIdQuickMatch)
+            repository.update { it.copy(darkTheme = true) }
+
+            assertEquals(null, repository.writeFailure.value)
+            assertEquals("tmdb(id)?[=-](\\d+)", repository.state.value.tmdbIdMatchPattern)
+            assertEquals(null, storage.raw("bgmIdQuickMatch"))
+            assertEquals(null, storage.raw("bgmIdMatchPattern"))
+            assertEquals(null, storage.raw("episodeOffsetEnabled"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `后台设置提交脱离页面作用域仍落库`() = runBlocking {
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val editGate = CompletableDeferred<Unit>()
+        try {
+            val storage = InMemoryStorage(editGate = editGate)
+            val repository = repository(storage, appScope)
+            repository.awaitLoaded()
+            val pageScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val launched = CompletableDeferred<Unit>()
+            pageScope.launch {
+                repository.updateInBackground { it.copy(webdavDefaultDirectory = "/flush-on-exit") }
+                launched.complete(Unit)
+                awaitCancellation()
+            }
+            launched.await()
+            withTimeout(3_000L) { storage.deferredEditStarted.await() }
+            pageScope.cancel()
+            editGate.complete(Unit)
+
+            withTimeout(3_000L) {
+                while (repository.state.value.webdavDefaultDirectory != "/flush-on-exit") delay(10)
+            }
+            assertEquals("/flush-on-exit", storage.raw("webdavDefaultDirectory"))
+            assertEquals("/flush-on-exit", repository.state.value.webdavDefaultDirectory)
+        } finally {
+            editGate.complete(Unit)
+            appScope.cancel()
+        }
+    }
+
+    @Test
+    fun `后台提交校验失败会暴露写失败且不污染当前设置`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val storage = InMemoryStorage()
+            val repository = repository(storage, scope)
+            repository.awaitLoaded()
+
+            repository.updateInBackground { it.copy(gatewayBaseUrl = "http://insecure.example.test") }
+
+            withTimeout(3_000L) {
+                while (repository.writeFailure.value == null) delay(10)
+            }
+            assertFalse(repository.writeFailure.value?.retryAvailable == true)
+            assertEquals("", repository.state.value.gatewayBaseUrl)
+            assertEquals(null, storage.raw("gatewayBaseUrl"))
         } finally {
             scope.cancel()
         }
@@ -287,7 +337,7 @@ class SettingsRepositoryImplTest {
                     ),
                 )
             }
-            assertEquals(BangumiSourcePreset.OFFICIAL, reloaded.state.value.bangumiDataSource.preset)
+            assertEquals(BangumiSourcePreset.GATEWAY, reloaded.state.value.bangumiDataSource.preset)
             assertEquals(
                 "https://changed-api.example.test",
                 reloaded.state.value.bangumiDataSource.customApiBaseUrl,
@@ -298,7 +348,7 @@ class SettingsRepositoryImplTest {
     }
 
     @Test
-    fun `损坏的自定义 Bangumi 地址恢复为官方且不丢弃用户字段`() = runBlocking {
+    fun `损坏的自定义 Bangumi 地址恢复为网关且不丢弃用户字段`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val repository = repository(
@@ -316,7 +366,7 @@ class SettingsRepositoryImplTest {
 
             repository.awaitLoaded()
 
-            assertEquals(BangumiSourcePreset.OFFICIAL, repository.state.value.bangumiDataSource.preset)
+            assertEquals(BangumiSourcePreset.GATEWAY, repository.state.value.bangumiDataSource.preset)
             assertEquals("http://unsafe.example.test", repository.state.value.bangumiDataSource.customApiBaseUrl)
         } finally {
             scope.cancel()
@@ -324,7 +374,7 @@ class SettingsRepositoryImplTest {
     }
 
     @Test
-    fun `未确认的第三方镜像在加载和运行时更新时都回落官方`() = runBlocking {
+    fun `未确认的第三方镜像在加载和运行时更新时都回落网关`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val customUrls = mapOf(
@@ -337,12 +387,12 @@ class SettingsRepositoryImplTest {
                 scope,
             )
             repository.awaitLoaded()
-            assertEquals(BangumiSourcePreset.OFFICIAL, repository.state.value.bangumiDataSource.preset)
+            assertEquals(BangumiSourcePreset.GATEWAY, repository.state.value.bangumiDataSource.preset)
 
             repository.update {
                 it.copy(bangumiDataSource = it.bangumiDataSource.copy(preset = BangumiSourcePreset.CUSTOM))
             }
-            assertEquals(BangumiSourcePreset.OFFICIAL, repository.state.value.bangumiDataSource.preset)
+            assertEquals(BangumiSourcePreset.GATEWAY, repository.state.value.bangumiDataSource.preset)
 
             val confirmedIdentity = io.github.weiyongzenqi.unuplayer.bangumi.resolveBangumiEndpoints(
                 preset = BangumiSourcePreset.CUSTOM,
@@ -766,6 +816,7 @@ class SettingsRepositoryImplTest {
         private val delayFirstEdit: Boolean = false,
         initialValues: Map<String, Any> = emptyMap(),
         failFirstRead: Boolean = false,
+        private val editGate: CompletableDeferred<Unit>? = null,
     ) : Storage {
         private val values = initialValues.toMutableMap()
         private var firstEditDelayed = false
@@ -780,6 +831,7 @@ class SettingsRepositoryImplTest {
             private set
 
         val firstEditStarted = CompletableDeferred<Unit>()
+        val deferredEditStarted = CompletableDeferred<Unit>()
         val coordinatedSnapshotReadStarted = CompletableDeferred<Unit>()
         private val concurrentEditObserved = CompletableDeferred<Unit>()
 
@@ -853,6 +905,10 @@ class SettingsRepositoryImplTest {
                 firstEditDelayed = true
                 firstEditStarted.complete(Unit)
                 delay(100)
+            }
+            if (editGate != null) {
+                deferredEditStarted.complete(Unit)
+                editGate.await()
             }
             super<Storage>.edit(block)
             if (waitingForConcurrentEdit) concurrentEditObserved.complete(Unit)

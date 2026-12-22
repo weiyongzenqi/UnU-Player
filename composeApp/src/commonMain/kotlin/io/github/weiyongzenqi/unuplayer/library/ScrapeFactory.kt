@@ -38,7 +38,7 @@ object ScrapeFactory {
                     gateway = bangumiEndpoints.gatewayEndpointOrNull(),
                 ),
             ),
-            downloader = downloader,
+            downloader = GatewayImageDownloader(downloader, settings),
             repo = repo,
             tmdb = tmdbApiFor(),
             uniqueCandidateAutoApply = settings.scrapeUniqueAutoApply,

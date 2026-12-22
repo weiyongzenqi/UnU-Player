@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +98,12 @@ fun App(
     val settings by dependencies.settingsRepository.state.collectAsState()
     val loadState by dependencies.settingsRepository.loadState.collectAsState()
     val scope = rememberCoroutineScope()
+
+    // 番剧识别关闭 = 纯播放器模式: 进程级批量补刮任务可能仍在后台跑(页面已切到设置), 必须立即停止,
+    // 保证关闭后不再产生任何在线刮削请求。
+    LaunchedEffect(settings.recognizeAnime) {
+        if (!settings.recognizeAnime) dependencies.batchScrapeCoordinator?.stop()
+    }
 
     when (val currentLoadState = loadState) {
         // 加载中: 纯背景, 不渲染任何 UI

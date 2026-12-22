@@ -1,6 +1,8 @@
 package io.github.weiyongzenqi.unuplayer.core.player
 
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * 播放器引擎抽象。接口在 commonMain, 实现在 platformMain(Android: MpvPlayerEngine)。
@@ -22,6 +24,12 @@ interface PlayerEngine : AutoCloseable {
 
     /** 内核名, 如 "MPV" */
     val kernelName: String
+
+    /**
+     * 运行期一次性提示（如 HDR 直出失败后自动降级 SDR）。不进入 [state]，避免影响播放状态机；
+     * UI 收集后短暂展示即可。无此能力的实现沿用默认空流。
+     */
+    val notices: Flow<PlayerNotice> get() = emptyFlow()
 
     /** 播放状态(播放中/暂停/时长/缓冲/音量/倍速...)。
      *  注意: 当前播放位置(positionMs)不在此 state 内, 见 [position](高频更新单独走流, 避免整个 UI 重组)。 */

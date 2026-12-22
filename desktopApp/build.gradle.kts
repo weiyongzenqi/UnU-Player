@@ -58,6 +58,10 @@ val stageWindowsLibmpv by tasks.registering(Sync::class) {
 
 compose.desktop.application {
     mainClass = "io.github.weiyongzenqi.unuplayer.app.MainKt"  // Kotlin 顶层 main() 编译为 MainKt(文件名+Kt), 非 Main 类
+    // 显式堆上限: 不设时 JVM 取物理内存 1/4(大内存机器可达数 GB), 而 Coil 内存缓存默认按
+    // 该上限的百分比分配, G1 在充裕堆里也不主动归还 —— 表现就是"用越久常驻内存越高"。
+    // 1 GiB 覆盖海报墙、弹幕图集与 4K software render 的堆内副本, 并给大库导入峰值留余量。
+    jvmArgs("-Xmx1024m")
     nativeDistributions {
         packageName = "UnU-Player"
         packageVersion = desktopPackageVersion
@@ -92,6 +96,8 @@ compose.desktop.application {
 tasks.withType<JavaExec>().configureEach {
     if (name == "run") {
         systemProperty("unu.libmpv.dir", rootProject.file("tools/libmpv/win64").absolutePath)
+        // 开发期与打包产物同参数, 避免"本机跑得好、装完就涨内存"。
+        jvmArgs("-Xmx1024m")
     }
 }
 

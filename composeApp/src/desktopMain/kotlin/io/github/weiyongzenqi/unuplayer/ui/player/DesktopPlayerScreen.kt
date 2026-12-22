@@ -169,6 +169,7 @@ fun DesktopPlayerScreen(
     val tracks by (engine?.tracks ?: defaultTracks).collectAsState()
     val settings by settingsRepository.state.collectAsState()
     val latestMediaUrl by rememberUpdatedState(media.url)
+    val latestRecognizeAnime by rememberUpdatedState(settings.recognizeAnime)
     var playbackMedia by remember(media.url) { mutableStateOf(media) }
     val scope = rememberCoroutineScope()
     val releaseCoordinator = remember(media.url, releaseLease) {
@@ -306,6 +307,20 @@ fun DesktopPlayerScreen(
     var matchToast by remember(media.url) { mutableStateOf<String?>(null) }
     var screenshotInProgress by remember(media.url) { mutableStateOf(false) }
     var showManualMatchDialog by remember(media.url) { mutableStateOf(false) }
+    var manualMatchFetchJob by remember(media.url) { mutableStateOf<Job?>(null) }
+    DisposableEffect(media.url) {
+        onDispose {
+            manualMatchFetchJob?.cancel()
+            manualMatchFetchJob = null
+        }
+    }
+    LaunchedEffect(settings.recognizeAnime) {
+        if (!settings.recognizeAnime) {
+            showManualMatchDialog = false
+            manualMatchFetchJob?.cancel()
+            manualMatchFetchJob = null
+        }
+    }
 
     fun updateDanmakuConfig(updated: DanmakuConfig) {
         val key = overrideKey
@@ -1418,11 +1433,11 @@ fun DesktopPlayerScreen(
             onDanmakuMatchToastChange = { enabled ->
                 scope.launch { settingsRepository.update { it.copy(danmakuShowMatchToast = enabled) } }
             },
-            danmakuApiReady = dandanplayApi != null,
+            danmakuApiReady = dandanplayApi != null && settings.recognizeAnime,
             onManualMatch = {
                 showSettingsSheet = false
                 controlsPinned = false
-                showManualMatchDialog = true
+                if (settings.recognizeAnime) showManualMatchDialog = true
             },
             onPickSiblingSubtitle = {
                 if (media.sourceKind != MediaSourceKind.WEBDAV) {
@@ -1531,7 +1546,7 @@ fun DesktopPlayerScreen(
         )
     }
 
-    if (showManualMatchDialog && dandanplayApi != null) {
+    if (showManualMatchDialog && dandanplayApi != null && settings.recognizeAnime) {
         val api = dandanplayApi
         val initialKeyword = remember(media.url, media.title, media.animeContext?.seriesTitle) {
             val fallback = media.title.ifBlank { media.url.substringAfterLast('/') }.let {
@@ -1549,9 +1564,12 @@ fun DesktopPlayerScreen(
             onConfirm = { selection ->
                 showManualMatchDialog = false
                 val targetUrl = media.url
-                scope.launch {
+                manualMatchFetchJob?.cancel()
+                manualMatchFetchJob = scope.launch {
                     try {
+                        if (!latestRecognizeAnime) return@launch
                         val fetchResult = withContext(Dispatchers.IO) {
+                            if (!latestRecognizeAnime) return@withContext Result.failure(IllegalStateException("番剧识别已关闭"))
                             runSuspendCatching { DandanplaySourceProvider(api).fetch(selection.episodeId) }
                         }
                         fetchResult.exceptionOrNull()?.let { error ->
@@ -1562,11 +1580,12 @@ fun DesktopPlayerScreen(
                             )
                         }
                         val entries = fetchResult.getOrElse { emptyList() }
-                        if (latestMediaUrl != targetUrl) return@launch
+                        if (latestMediaUrl != targetUrl || !latestRecognizeAnime) return@launch
 
                         danmakuEntries = entries
                         currentEpisodeTitle = selection.episodeTitle
                         withContext(Dispatchers.IO) {
+                            if (!latestRecognizeAnime) return@withContext
                             val isRemote = targetUrl.startsWith("http", ignoreCase = true)
                             val cacheKey = when {
                                 mediaServerPlayback != null -> recordKey
@@ -1574,6 +1593,7 @@ fun DesktopPlayerScreen(
                                 else -> computeDanmakuHash()?.second
                             }
                             cacheKey?.let { key ->
+                                if (!latestRecognizeAnime) return@withContext
                                 runSuspendCatching {
                                     manualMatchCacheRepository.save(
                                         key,
@@ -1593,6 +1613,7 @@ fun DesktopPlayerScreen(
                                     )
                                 }
                             }
+                            if (!latestRecognizeAnime) return@withContext
                             runSuspendCatching {
                                 playbackRepository?.updateDanmaku(
                                     recordKey,
@@ -1609,6 +1630,7 @@ fun DesktopPlayerScreen(
                                 )
                             }
                         }
+                        if (latestMediaUrl != targetUrl || !latestRecognizeAnime) return@launch
                         if (settings.danmakuShowMatchToast) {
                             matchToast = "弹幕匹配方式：手动匹配（${selection.animeTitle}）"
                         }

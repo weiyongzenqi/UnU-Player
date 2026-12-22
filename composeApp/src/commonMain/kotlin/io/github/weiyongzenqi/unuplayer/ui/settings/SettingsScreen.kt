@@ -40,12 +40,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -63,6 +67,7 @@ import io.github.weiyongzenqi.unuplayer.mediaserver.MediaServerConnectionService
 import io.github.weiyongzenqi.unuplayer.core.player.HdrMode
 import io.github.weiyongzenqi.unuplayer.domain.SettingsRepository
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
+import io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
 import io.github.weiyongzenqi.unuplayer.domain.ScrapeTriggerMode
 import io.github.weiyongzenqi.unuplayer.domain.StartupHome
 import io.github.weiyongzenqi.unuplayer.domain.WebDavConnection
@@ -90,13 +95,13 @@ import io.github.weiyongzenqi.unuplayer.danmaku.source.DanmakuMatcher
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DanmakuMatchConfig
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DanmakuMatchMethod
 import io.github.weiyongzenqi.unuplayer.danmaku.source.parseDanmakuMatchOrder
-import io.github.weiyongzenqi.unuplayer.domain.DEFAULT_DANMAKU_MATCH_PRIORITY
 import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.playback.sync.PlaybackSyncTrigger
 import io.github.weiyongzenqi.unuplayer.ui.danmakuEngineDetailsText
 import io.github.weiyongzenqi.unuplayer.ui.danmakuEnginePresentations
 import io.github.weiyongzenqi.unuplayer.bangumi.BangumiSourcePreset
+import io.github.weiyongzenqi.unuplayer.bangumi.recoverBangumiCustomSiteBaseUrl
 import io.github.weiyongzenqi.unuplayer.bangumi.resolveBangumiEndpoints
 import io.github.weiyongzenqi.unuplayer.bangumi.validateBangumiCustomEndpoints
 import io.github.weiyongzenqi.unuplayer.bangumi.comment.BangumiCommentApi
@@ -107,6 +112,128 @@ import io.github.weiyongzenqi.unuplayer.anirss.AniRssServerProfile
 import io.github.weiyongzenqi.unuplayer.anirss.validateAniRssBaseUrl
 
 private const val SETTINGS_TEXT_DEBOUNCE_MS = 400L
+
+@Stable
+private class DebouncedTextState(initial: String) {
+    var text by mutableStateOf(initial)
+    var error by mutableStateOf<String?>(null)
+}
+
+/**
+ * 区分“仓库回灌的外部值”“自己迟到的写入回声”和“用户尚未提交的新输入”：
+ * - 自己提交过的值会回传为 stored，不得覆盖正在输入的新值；
+ * - 外部重置仅在用户没有未提交内容时回灌输入框；
+ * - 离页 flush 跳过已经提交过的相同值。
+ */
+internal class DebouncedSettingTextSync(initialStored: String) {
+    private var lastSynced = initialStored
+    private var lastSubmitted: String? = null
+    private val pendingEchoes = ArrayDeque<String>()
+
+    fun markSubmitted(value: String) {
+        lastSubmitted = value
+        if (pendingEchoes.lastOrNull() != value) pendingEchoes.addLast(value)
+    }
+
+    /** 返回 true 表示应把输入框回灌为 [newStored]；自己迟到的回声不覆盖当前输入。 */
+    fun onStoredChanged(newStored: String, currentText: String): Boolean {
+        if (newStored == lastSynced) return false
+        val previous = lastSynced
+        lastSynced = newStored
+        val ownEcho = if (newStored in pendingEchoes) {
+            pendingEchoes.remove(newStored)
+            true
+        } else {
+            false
+        }
+        if (newStored == currentText) return false
+        if (ownEcho) return false
+        return if (currentText == previous || currentText == lastSubmitted) {
+            lastSubmitted = newStored
+            true
+        } else {
+            false
+        }
+    }
+
+    fun shouldFlush(currentText: String, stored: String): Boolean =
+        currentText != stored && currentText != lastSubmitted
+}
+
+private val DebouncedTextStateSaver = Saver<DebouncedTextState, String>(
+    save = { it.text },
+    restore = { DebouncedTextState(it) },
+)
+
+/**
+ * 设置页文本输入的统一定时提交器：
+ * - 输入期间 400ms 防抖，不逐键写盘；
+ * - 外部设置变化（如重置）时回灌输入框，但不覆盖用户尚未提交的新输入；
+ * - 离页/字段移除时把尚未提交且合法的内容提交到仓库应用作用域，避免导航取消协程丢末次编辑；
+ * - 校验失败只内联报错、不落库。
+ */
+@Composable
+private fun rememberDebouncedSettingText(
+    stored: String,
+    repository: SettingsRepository,
+    saveable: Boolean = true,
+    validate: (String) -> Boolean = { true },
+    invalidMessage: String = "",
+    apply: (SettingsState, String) -> SettingsState,
+): DebouncedTextState {
+    val state: DebouncedTextState = if (saveable) {
+        rememberSaveable(saver = DebouncedTextStateSaver) { DebouncedTextState(stored) }
+    } else {
+        remember { DebouncedTextState(stored) }
+    }
+    val sync = remember { DebouncedSettingTextSync(stored) }
+    val storedState = rememberUpdatedState(stored)
+    val latestRepository by rememberUpdatedState(repository)
+    val latestValidate by rememberUpdatedState(validate)
+    val latestInvalidMessage by rememberUpdatedState(invalidMessage)
+    val latestApply by rememberUpdatedState(apply)
+
+    LaunchedEffect(stored) {
+        if (sync.onStoredChanged(stored, state.text)) {
+            state.text = stored
+            state.error = null
+        }
+    }
+
+    LaunchedEffect(state.text, stored) {
+        if (state.text == stored) {
+            // 输入回到当前已存值时必须清理旧校验错误，不能保留假报错。
+            state.error = null
+            return@LaunchedEffect
+        }
+        delay(SETTINGS_TEXT_DEBOUNCE_MS)
+        val value = state.text
+        if (value == stored) {
+            state.error = null
+            return@LaunchedEffect
+        }
+        if (latestValidate(value)) {
+            state.error = null
+            sync.markSubmitted(value)
+            latestRepository.updateInBackground { latestApply(it, value) }
+        } else {
+            state.error = latestInvalidMessage
+        }
+    }
+
+    val latestState = rememberUpdatedState(state)
+    val latestSync = rememberUpdatedState(sync)
+    DisposableEffect(Unit) {
+        onDispose {
+            val value = latestState.value.text
+            if (latestSync.value.shouldFlush(value, storedState.value) && latestValidate(value)) {
+                latestSync.value.markSubmitted(value)
+                latestRepository.updateInBackground { latestApply(it, value) }
+            }
+        }
+    }
+    return state
+}
 
 /**
  * 设置页。二级菜单: 根页是分类列表, 点进分类看具体项(根页不再一屏铺开所有设置)。
@@ -146,8 +273,12 @@ fun SettingsScreen(
         else -> runCatching { SettingsSection.valueOf(sectionKey) }.getOrNull()
     }
 
-    // 子分类下拦截系统返回键: 先回根页, 而非直接退出设置。
-    AppBackHandler(enabled = section != null) { sectionKey = "" }
+    // 三级菜单: 子页先回父分类, 顶层分类再回根页, 根页才交给 onBack。
+    fun navigateUp() {
+        val current = section
+        sectionKey = if (current?.parent != null) current.parent.name else ""
+    }
+    AppBackHandler(enabled = section != null) { navigateUp() }
 
     Scaffold(
         topBar = {
@@ -156,7 +287,7 @@ fun SettingsScreen(
                 navigationIcon = {
                     if (section != null || onBack != null) {
                         IconButton(onClick = {
-                            if (section != null) sectionKey = "" else onBack?.invoke()
+                            if (section != null) navigateUp() else onBack?.invoke()
                         }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
@@ -172,9 +303,10 @@ fun SettingsScreen(
         ) {
             val s = section
             if (s == null) {
-                SettingsSection.entries.forEachIndexed { index, cat ->
+                val roots = SettingsSection.entries.filter { it.parent == null }
+                roots.forEachIndexed { index, cat ->
                     item(key = cat.name) { CategoryRow(cat) { sectionKey = cat.name } }
-                    if (index < SettingsSection.entries.lastIndex) {
+                    if (index < roots.lastIndex) {
                         item { HorizontalDivider() }
                     }
                 }
@@ -197,12 +329,35 @@ fun SettingsScreen(
                         }
                     }
                     SettingsSection.INTERFACE -> interfaceItems(state, scope, repository, scheduleAvailable)
+                    SettingsSection.GATEWAY -> item { GatewayConnectionSettingsSlot(repository) }
                     SettingsSection.OTHER -> {
+                        val children = SettingsSection.entries.filter { it.parent == SettingsSection.OTHER }
+                        children.forEachIndexed { index, child ->
+                            item(key = child.name) { CategoryRow(child) { sectionKey = child.name } }
+                            item { HorizontalDivider() }
+                        }
+                        // 低频且风险高的开关固定放在「其他」最底部，避免误触。
+                        item { SubsectionTitle("安全与诊断") }
                         securityItems(state, scope, repository)
                         item { LogSettingsSlot(repository = repository) }
-                        item { StorageSectionSlot(appLogger) }
                     }
                     SettingsSection.WEBDAV -> webdavItems(state, scope, repository, connections)
+                    SettingsSection.LIBRARY_MANAGEMENT -> item {
+                        if (scrapedRepository != null) {
+                            LibraryManagementSlot(
+                                scrapedRepo = scrapedRepository,
+                                webDavRepo = webDavRepository,
+                                smbRepo = smbRepository,
+                                scanCoordinator = posterWallScanCoordinator,
+                                repository = repository,
+                            )
+                        } else {
+                            Text("媒体库不可用", modifier = Modifier.padding(16.dp))
+                        }
+                    }
+                    SettingsSection.CACHE -> item {
+                        StorageSectionSlot(appLogger = appLogger, scrapedRepo = scrapedRepository)
+                    }
                     SettingsSection.PLAYBACK_HISTORY -> {
                         // 同步设置放顶部: 避免被长列表播放记录顶下去需拉半天才看到。
                         item {
@@ -222,7 +377,7 @@ fun SettingsScreen(
                         }
                     }
                     SettingsSection.ABOUT -> aboutItems()
-                    SettingsSection.ANI_RSS -> item { AniRssSettingsSlot(aniRssRepository) }
+                    SettingsSection.ANI_RSS -> item { AniRssSettingsSlot(aniRssRepository, onlineEnabled = state.recognizeAnime) }
                 }
             }
         }
@@ -230,23 +385,39 @@ fun SettingsScreen(
 }
 
 /** 设置分类(二级菜单根项)。 */
-enum class SettingsSection(val title: String, val icon: ImageVector, val summary: String) {
+enum class SettingsSection(
+    val title: String,
+    val icon: ImageVector,
+    val summary: String,
+    /** 非空表示这是某个分类的子页，只在父分类页面里以入口行的形式出现。 */
+    val parent: SettingsSection? = null,
+) {
     PLAYBACK("播放", Icons.Rounded.PlayCircle, "解码、音频后端、HDR、缓存、倍速"),
     SUBTITLE("字幕", Icons.Rounded.Subtitles, "样式、字体、颜色、默认匹配"),
     PLAYBACK_HISTORY("播放记录", Icons.Rounded.History, "续播、进度、弹幕匹配、同步"),
     ANIME("番剧", Icons.Rounded.LiveTv, "番剧识别开关"),
-    POSTER_WALL("海报墙", Icons.Rounded.VideoLibrary, "扫描、刮削库、缓存、季度分组"),
+    POSTER_WALL("海报墙", Icons.Rounded.VideoLibrary, "扫描、季徽章、图片缓存上限"),
     INTERFACE("界面", Icons.Rounded.Palette, "启动首页、窗口行为、主题、动态取色、返回动画"),
-    OTHER("其他", Icons.Rounded.MoreVert, "安全、日志、存储"),
-    WEBDAV("WebDAV", Icons.Rounded.Cloud, "默认连接/目录、排序、Season、面包屑、搜索、番剧匹配"),
+    OTHER("其他", Icons.Rounded.MoreVert, "媒体库、网关、Ani-RSS、WebDAV、缓存"),
+    LIBRARY_MANAGEMENT("媒体库管理", Icons.Rounded.VideoLibrary, "刮削库、导入导出、屏蔽恢复", OTHER),
+    GATEWAY("网关", Icons.Rounded.Cloud, "独立密钥、优选 IP、IPv4/IPv6", OTHER),
+    WEBDAV("WebDAV", Icons.Rounded.Cloud, "默认连接/目录、排序、Season、面包屑、搜索", OTHER),
+    ANI_RSS("Ani-RSS", Icons.Rounded.Cloud, "地址、密钥与连接验证", OTHER),
+    CACHE("缓存管理", Icons.Rounded.Storage, "分类占用、单项清理、数据库维护", OTHER),
     ABOUT("关于", Icons.Rounded.Info, "开源依赖与项目地址"),
-    ANI_RSS("Ani-RSS", Icons.Rounded.Cloud, "地址、密钥与连接验证"),
 }
 
 @Composable
-private fun AniRssSettingsSlot(repository: AniRssRepository?) {
+private fun AniRssSettingsSlot(repository: AniRssRepository?, onlineEnabled: Boolean) {
     if (repository == null) {
         Text("Ani-RSS 当前不可用", modifier = Modifier.padding(16.dp))
+        return
+    }
+    if (!onlineEnabled) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Ani-RSS 连接", style = MaterialTheme.typography.titleMedium)
+            Text(RECOGNIZE_ANIME_DISABLED_MESSAGE, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         return
     }
     val scope = rememberCoroutineScope()
@@ -408,21 +579,14 @@ private fun LazyListScope.playbackItems(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
-        var localAudioPattern by rememberSaveable { mutableStateOf(state.defaultAudioTrackPattern) }
-        LaunchedEffect(state.defaultAudioTrackPattern) {
-            if (localAudioPattern != state.defaultAudioTrackPattern) {
-                localAudioPattern = state.defaultAudioTrackPattern
-            }
-        }
-        LaunchedEffect(localAudioPattern, state.defaultAudioTrackPattern) {
-            if (localAudioPattern != state.defaultAudioTrackPattern) {
-                delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                repository.update { it.copy(defaultAudioTrackPattern = localAudioPattern) }
-            }
-        }
+        val audioPattern = rememberDebouncedSettingText(
+            stored = state.defaultAudioTrackPattern,
+            repository = repository,
+            apply = { s, value -> s.copy(defaultAudioTrackPattern = value) },
+        )
         OutlinedTextField(
-            value = localAudioPattern,
-            onValueChange = { localAudioPattern = it },
+            value = audioPattern.text,
+            onValueChange = { audioPattern.text = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             singleLine = true,
             label = { Text("音轨关键词 / 正则") },
@@ -485,14 +649,16 @@ private fun LazyListScope.playbackItems(
         )
     }
 
-    // 性能监测 overlay(默认关; 开启后播放器左上角常驻 FPS/帧耗时/帧分布波形/内存/CPU, 用于排查掉帧)
-    item {
-        SwitchRow(
-            title = "性能监测 overlay",
-            subtitle = "播放器左上角常驻 FPS/帧耗时/帧分布/内存/CPU(排查掉帧用, 不需要时关闭省开销)",
-            checked = state.perfMonitorOverlay,
-            onCheckedChange = { v -> scope.launch { repository.update { it.copy(perfMonitorOverlay = v) } } },
-        )
+    // 性能监测 overlay(仅 Android 播放器实现; 桌面隐藏避免出现无效开关)
+    if (io.github.weiyongzenqi.unuplayer.core.platform.isAndroidPlatform()) {
+        item {
+            SwitchRow(
+                title = "性能监测 overlay",
+                subtitle = "播放器左上角常驻 FPS/帧耗时/帧分布/内存/CPU(排查掉帧用, 不需要时关闭省开销)",
+                checked = state.perfMonitorOverlay,
+                onCheckedChange = { v -> scope.launch { repository.update { it.copy(perfMonitorOverlay = v) } } },
+            )
+        }
     }
 }
 
@@ -630,21 +796,14 @@ private fun LazyListScope.subtitleItems(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
-        var localSubtitlePattern by rememberSaveable { mutableStateOf(state.defaultSubtitleTrackPattern) }
-        LaunchedEffect(state.defaultSubtitleTrackPattern) {
-            if (localSubtitlePattern != state.defaultSubtitleTrackPattern) {
-                localSubtitlePattern = state.defaultSubtitleTrackPattern
-            }
-        }
-        LaunchedEffect(localSubtitlePattern, state.defaultSubtitleTrackPattern) {
-            if (localSubtitlePattern != state.defaultSubtitleTrackPattern) {
-                delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                repository.update { it.copy(defaultSubtitleTrackPattern = localSubtitlePattern) }
-            }
-        }
+        val subtitlePattern = rememberDebouncedSettingText(
+            stored = state.defaultSubtitleTrackPattern,
+            repository = repository,
+            apply = { s, value -> s.copy(defaultSubtitleTrackPattern = value) },
+        )
         OutlinedTextField(
-            value = localSubtitlePattern,
-            onValueChange = { localSubtitlePattern = it },
+            value = subtitlePattern.text,
+            onValueChange = { subtitlePattern.text = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             singleLine = true,
             label = { Text("字幕关键词 / 正则") },
@@ -740,22 +899,15 @@ private fun LazyListScope.animeItems(
     // 弹弹play 凭证(弹幕数据源; 用户手动填写, 见 DESIGN.md §12.1.2)
     item { SubsectionTitle("弹弹play 凭证") }
     item {
-        // 本地 state 缓存输入避免光标跳动(同"默认目录" OutlinedTextField 写法)
-        var localAppId by rememberSaveable { mutableStateOf(state.dandanplayAppId) }
-        LaunchedEffect(state.dandanplayAppId) {
-            if (localAppId != state.dandanplayAppId) {
-                localAppId = state.dandanplayAppId
-            }
-        }
-        LaunchedEffect(localAppId, state.dandanplayAppId) {
-            if (localAppId != state.dandanplayAppId) {
-                delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                repository.update { it.copy(dandanplayAppId = localAppId) }
-            }
-        }
+        // 本地 state 缓存输入避免光标跳动；离页/失焦由 helper 兜底提交。
+        val appId = rememberDebouncedSettingText(
+            stored = state.dandanplayAppId,
+            repository = repository,
+            apply = { s, value -> s.copy(dandanplayAppId = value) },
+        )
         OutlinedTextField(
-            value = localAppId,
-            onValueChange = { localAppId = it },
+            value = appId.text,
+            onValueChange = { appId.text = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             singleLine = true,
             label = { Text("AppId") },
@@ -763,21 +915,15 @@ private fun LazyListScope.animeItems(
     }
     item {
         // AppSecret 只留在当前 Compose 内存，不进入 SavedState/Bundle。
-        var localAppSecret by remember { mutableStateOf(state.dandanplayAppSecret) }
-        LaunchedEffect(state.dandanplayAppSecret) {
-            if (localAppSecret != state.dandanplayAppSecret) {
-                localAppSecret = state.dandanplayAppSecret
-            }
-        }
-        LaunchedEffect(localAppSecret, state.dandanplayAppSecret) {
-            if (localAppSecret != state.dandanplayAppSecret) {
-                delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                repository.update { it.copy(dandanplayAppSecret = localAppSecret) }
-            }
-        }
+        val appSecret = rememberDebouncedSettingText(
+            stored = state.dandanplayAppSecret,
+            repository = repository,
+            saveable = false,
+            apply = { s, value -> s.copy(dandanplayAppSecret = value) },
+        )
         OutlinedTextField(
-            value = localAppSecret,
-            onValueChange = { localAppSecret = it },
+            value = appSecret.text,
+            onValueChange = { appSecret.text = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             singleLine = true,
             label = { Text("AppSecret") },
@@ -804,10 +950,17 @@ private fun LazyListScope.animeItems(
         var testing by remember { mutableStateOf(false) }
         Button(
             onClick = {
-                val proxyReady = state.dandanplayUseProxy   // 端点 + Key 内置, 开关开即就绪
+                if (!state.recognizeAnime) {
+                    testResult = RECOGNIZE_ANIME_DISABLED_MESSAGE
+                    return@Button
+                }
+                val proxyReady = state.dandanplayUseProxy   // 端点 + Key 由网关连接配置提供
                 val directReady = !state.dandanplayUseProxy && state.dandanplayAppId.isNotBlank() && state.dandanplayAppSecret.isNotBlank()
                 if (!proxyReady && !directReady) {
                     testResult = "请先填写 AppId / AppSecret"; return@Button
+                }
+                if (state.dandanplayUseProxy && !isGatewayRuntimeCurrent(state)) {
+                    testResult = "网关设置已修改，请先重启播放器再测试"; return@Button
                 }
                 testing = true; testResult = null
                 scope.launch {
@@ -844,10 +997,17 @@ private fun LazyListScope.animeItems(
         var matching by remember { mutableStateOf(false) }
         Button(
             onClick = {
-                val proxyReady = state.dandanplayUseProxy   // 端点 + Key 内置, 开关开即就绪
+                if (!state.recognizeAnime) {
+                    matchResult = RECOGNIZE_ANIME_DISABLED_MESSAGE
+                    return@Button
+                }
+                val proxyReady = state.dandanplayUseProxy   // 端点 + Key 由网关连接配置提供
                 val directReady = !state.dandanplayUseProxy && state.dandanplayAppId.isNotBlank() && state.dandanplayAppSecret.isNotBlank()
                 if (!proxyReady && !directReady) {
                     matchResult = "请先填写 AppId / AppSecret"; return@Button
+                }
+                if (state.dandanplayUseProxy && !isGatewayRuntimeCurrent(state)) {
+                    matchResult = "网关设置已修改，请先重启播放器再测试"; return@Button
                 }
                 matching = true; matchResult = null
                 scope.launch {
@@ -1029,35 +1189,23 @@ private fun LazyListScope.animeItems(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         )
         if (DanmakuMatchMethod.TMDB_PATH in order) {
-            var localTmdb by rememberSaveable { mutableStateOf(state.tmdbIdMatchPattern) }
             // D-V04: 用户输入的正则必须通过校验(长度 ≤64 且可编译)才落库, 失败内联提示(设置页家族风格)。
-            var tmdbPatternError by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(state.tmdbIdMatchPattern) {
-                if (localTmdb != state.tmdbIdMatchPattern) {
-                    localTmdb = state.tmdbIdMatchPattern
-                    tmdbPatternError = null
-                }
-            }
-            LaunchedEffect(localTmdb, state.tmdbIdMatchPattern) {
-                if (localTmdb != state.tmdbIdMatchPattern) {
-                    delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                    if (DanmakuMatcher.isValidIdMatchPattern(localTmdb)) {
-                        tmdbPatternError = null
-                        repository.update { it.copy(tmdbIdMatchPattern = localTmdb) }
-                    } else {
-                        tmdbPatternError = "正则无效或超过 64 字符, 未保存"
-                    }
-                }
-            }
+            val tmdbPattern = rememberDebouncedSettingText(
+                stored = state.tmdbIdMatchPattern,
+                repository = repository,
+                validate = { DanmakuMatcher.isValidIdMatchPattern(it) },
+                invalidMessage = "正则无效或超过 64 字符, 未保存",
+                apply = { s, value -> s.copy(tmdbIdMatchPattern = value) },
+            )
             OutlinedTextField(
-                value = localTmdb,
-                onValueChange = { localTmdb = it },
+                value = tmdbPattern.text,
+                onValueChange = { tmdbPattern.text = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 singleLine = true,
-                isError = tmdbPatternError != null,
+                isError = tmdbPattern.error != null,
                 label = { Text("tmdbId 匹配正则") },
             )
-            tmdbPatternError?.let { message ->
+            tmdbPattern.error?.let { message ->
                 Text(
                     message,
                     style = MaterialTheme.typography.bodySmall,
@@ -1104,7 +1252,9 @@ private fun BangumiSourceSettings(
     var pendingPreset by remember { mutableStateOf<BangumiSourcePreset?>(null) }
     var showDisclaimer by remember { mutableStateOf(false) }
     var editingCustom by remember { mutableStateOf(state.bangumiDataSource.preset == BangumiSourcePreset.CUSTOM) }
-    var localSite by rememberSaveable { mutableStateOf(state.bangumiDataSource.customSiteBaseUrl) }
+    var localSite by rememberSaveable {
+        mutableStateOf(recoverBangumiCustomSiteBaseUrl(state.bangumiDataSource.customSiteBaseUrl))
+    }
     var localApi by rememberSaveable { mutableStateOf(state.bangumiDataSource.customApiBaseUrl) }
     var localNext by rememberSaveable { mutableStateOf(state.bangumiDataSource.customNextApiBaseUrl) }
     var localImage by rememberSaveable { mutableStateOf(state.bangumiDataSource.customImageBaseUrl) }
@@ -1189,15 +1339,15 @@ private fun BangumiSourceSettings(
             when (state.bangumiDataSource.preset) {
                 BangumiSourcePreset.GATEWAY -> "当前使用 UnU Gateway转发bangumi：Bangumi 请求与图片均经自建网关中转。"
                 BangumiSourcePreset.OFFICIAL -> "当前使用 Bangumi 官方 v0 API、Next API 与图片服务。"
-                BangumiSourcePreset.CUSTOM -> "当前使用用户配置的独立站点、v0 API、Next API 与图片地址。"
-            },
+                BangumiSourcePreset.CUSTOM -> "当前使用用户配置的独立 v0 API、Next API 与图片地址。"
+            } + " 时间表聚合、TMDB、弹弹代理与映射不属于 Bangumi 源预设范围，始终走当前网关（若已设置自定义网关地址则走自定义网关）。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
 
         if (state.bangumiDataSource.preset == BangumiSourcePreset.CUSTOM || editingCustom) {
-            BangumiEndpointField("站点地址", localSite) { localSite = it }
+            // 站点地址仅用于兼容 identity/来源标识，无实际抓取或外链消费，故不提供可编辑入口。
             BangumiEndpointField("v0 API 地址", localApi) { localApi = it }
             BangumiEndpointField("Next API 地址（含 /p1）", localNext) { localNext = it }
             BangumiEndpointField("图片地址", localImage) { localImage = it }
@@ -1226,7 +1376,7 @@ private fun BangumiSourceSettings(
                                 )
                             }
                             validationMessage = if (requiresReconfirmation) {
-                                "自定义源已保存；端点已变化，已切回官方，请重新选择自定义并确认风险"
+                                "自定义源已保存；端点已变化，已切回网关预设，请重新选择自定义并确认风险"
                             } else {
                                 "自定义源已保存"
                             }
@@ -1247,6 +1397,15 @@ private fun BangumiSourceSettings(
 
         Button(
             onClick = {
+                if (!state.recognizeAnime) {
+                    testMessage = RECOGNIZE_ANIME_DISABLED_MESSAGE
+                    return@Button
+                }
+                val presetForTest = if (editingCustom) BangumiSourcePreset.CUSTOM else state.bangumiDataSource.preset
+                if (presetForTest == BangumiSourcePreset.GATEWAY && !isGatewayRuntimeCurrent(state)) {
+                    testMessage = "网关设置已修改，请先重启播放器再测试"
+                    return@Button
+                }
                 testing = true
                 testMessage = null
                 scope.launch {
@@ -1441,26 +1600,28 @@ private fun LazyListScope.interfaceItems(
         }
     }
 
-    item {
-        SwitchRow(
-            title = "预测性返回动画",
-            subtitle = "返回时播放器跟手缩放平移(Android 14+)",
-            checked = state.predictiveBack,
-            onCheckedChange = { v ->
-                scope.launch { repository.update { it.copy(predictiveBack = v) } }
-            },
-        )
-    }
+    if (io.github.weiyongzenqi.unuplayer.core.platform.isAndroidPlatform()) {
+        item {
+            SwitchRow(
+                title = "预测性返回动画",
+                subtitle = "返回时播放器跟手缩放平移(Android 14+)",
+                checked = state.predictiveBack,
+                onCheckedChange = { v ->
+                    scope.launch { repository.update { it.copy(predictiveBack = v) } }
+                },
+            )
+        }
 
-    item {
-        SwitchRow(
-            title = "动态取色",
-            subtitle = "Android 12+ 跟随系统壁纸配色",
-            checked = state.dynamicColor,
-            onCheckedChange = { v ->
-                scope.launch { repository.update { it.copy(dynamicColor = v) } }
-            },
-        )
+        item {
+            SwitchRow(
+                title = "动态取色",
+                subtitle = "Android 12+ 跟随系统壁纸配色",
+                checked = state.dynamicColor,
+                onCheckedChange = { v ->
+                    scope.launch { repository.update { it.copy(dynamicColor = v) } }
+                },
+            )
+        }
     }
     item {
         SwitchRow(
@@ -1620,30 +1781,21 @@ private fun LazyListScope.webdavItems(
     // 默认目录
     item {
         SubsectionTitle("默认目录")
-        // 本地 state 缓存输入: value 直接绑 settings flow + onValueChange 异步写回 flow 会让
-        // TextField 值在"旧值→新值"往返中丢失光标位置(输入 / 等字符时光标乱跳)。
-        // 改为本地持有并防抖写回；外部重置时仍同步回灌输入框。
-        var localDir by rememberSaveable { mutableStateOf(state.webdavDefaultDirectory) }
-        LaunchedEffect(state.webdavDefaultDirectory) {
-            if (localDir != state.webdavDefaultDirectory) {
-                localDir = state.webdavDefaultDirectory
-            }
-        }
-        LaunchedEffect(localDir, state.webdavDefaultDirectory) {
-            if (localDir != state.webdavDefaultDirectory) {
-                delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                repository.update { it.copy(webdavDefaultDirectory = localDir) }
-            }
-        }
+        // 本地 state 持有并防抖写回；外部重置时 sync，离页时 helper 兜底提交。
+        val dirState = rememberDebouncedSettingText(
+            stored = state.webdavDefaultDirectory,
+            repository = repository,
+            apply = { s, value -> s.copy(webdavDefaultDirectory = value) },
+        )
         OutlinedTextField(
-            value = localDir,
-            onValueChange = { localDir = it },
+            value = dirState.text,
+            onValueChange = { dirState.text = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             singleLine = true,
             label = { Text("例如: /视频/动画") },
             trailingIcon = {
                 IconButton(onClick = {
-                    localDir = "/"
+                    dirState.text = "/"
                 }) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "重置")
                 }
@@ -1684,21 +1836,14 @@ private fun LazyListScope.webdavItems(
     }
     if (state.webdavAutoEnterSeasonFolder) {
         item {
-            var localPattern by rememberSaveable { mutableStateOf(state.webdavSeasonFolderPattern) }
-            LaunchedEffect(state.webdavSeasonFolderPattern) {
-                if (localPattern != state.webdavSeasonFolderPattern) {
-                    localPattern = state.webdavSeasonFolderPattern
-                }
-            }
-            LaunchedEffect(localPattern, state.webdavSeasonFolderPattern) {
-                if (localPattern != state.webdavSeasonFolderPattern) {
-                    delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                    repository.update { it.copy(webdavSeasonFolderPattern = localPattern) }
-                }
-            }
+            val patternState = rememberDebouncedSettingText(
+                stored = state.webdavSeasonFolderPattern,
+                repository = repository,
+                apply = { s, value -> s.copy(webdavSeasonFolderPattern = value) },
+            )
             OutlinedTextField(
-                value = localPattern,
-                onValueChange = { localPattern = it },
+                value = patternState.text,
+                onValueChange = { patternState.text = it },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                 singleLine = true,
                 label = { Text("匹配模式（支持 * 和 ?）") },
@@ -1711,78 +1856,13 @@ private fun LazyListScope.webdavItems(
                     FilterChip(
                         selected = false,
                         onClick = {
-                            localPattern = preset
+                            patternState.text = preset
                         },
                         label = { Text(preset) },
                     )
                 }
             }
         }
-    }
-
-    // 番剧识别匹配：海报墙已确认的 Bangumi 季身份直接约束弹幕；URL 正则提取仍为预留入口。
-    item {
-        SubsectionTitle("番剧识别匹配")
-        Text(
-            "海报墙已确认的 Bangumi 季关联会约束弹幕季度；URL bgmid 提取仍为预留设置",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        SwitchRow(
-            title = "bgmid 快速匹配",
-            subtitle = "预留：从 URL 提取 bgmid 获取番剧信息",
-            checked = state.bgmIdQuickMatch,
-            onCheckedChange = { v -> scope.launch { repository.update { it.copy(bgmIdQuickMatch = v) } } },
-        )
-    }
-    if (state.bgmIdQuickMatch) {
-        item {
-            var localBgm by rememberSaveable { mutableStateOf(state.bgmIdMatchPattern) }
-            var bgmPatternError by remember { mutableStateOf<String?>(null) }
-            LaunchedEffect(state.bgmIdMatchPattern) {
-                if (localBgm != state.bgmIdMatchPattern) {
-                    localBgm = state.bgmIdMatchPattern
-                    bgmPatternError = null
-                }
-            }
-            LaunchedEffect(localBgm, state.bgmIdMatchPattern) {
-                if (localBgm != state.bgmIdMatchPattern) {
-                    delay(SETTINGS_TEXT_DEBOUNCE_MS)
-                    if (DanmakuMatcher.isValidIdMatchPattern(localBgm)) {
-                        bgmPatternError = null
-                        repository.update { it.copy(bgmIdMatchPattern = localBgm) }
-                    } else {
-                        bgmPatternError = "正则无效或超过 64 字符, 未保存"
-                    }
-                }
-            }
-            OutlinedTextField(
-                value = localBgm,
-                onValueChange = { localBgm = it },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                singleLine = true,
-                isError = bgmPatternError != null,
-                label = { Text("bgmid 匹配正则") },
-            )
-            bgmPatternError?.let { message ->
-                Text(
-                    message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-    }
-    // 剧集偏移与 tmdbId 提取无依赖, 独立开关(原误嵌套在 tmdbId 块内, 不开 tmdbId 就看不到)
-    item {
-        SwitchRow(
-            title = "弹幕自动剧集偏移（实验中）",
-            subtitle = "修复 SxEx 季内编号与弹幕库绝对编号不匹配",
-            checked = state.episodeOffsetEnabled,
-            onCheckedChange = { v -> scope.launch { repository.update { it.copy(episodeOffsetEnabled = v) } } },
-        )
     }
 
     // 文件搜索
@@ -1895,11 +1975,6 @@ private fun LazyListScope.webdavItems(
                             webdavShowBreadcrumb = true,
                             webdavAutoEnterSeasonFolder = false,
                             webdavSeasonFolderPattern = "Season*",
-                            bgmIdQuickMatch = true,
-                            bgmIdMatchPattern = "bgm(id)?[=-](\\d+)",
-                            danmakuMatchPriority = DEFAULT_DANMAKU_MATCH_PRIORITY,
-                            tmdbIdMatchPattern = "tmdb(id)?[=-](\\d+)",
-                            episodeOffsetEnabled = false,
                             webdavEnableSearch = true,
                             webdavSearchScope = WebDavSearchScope.CURRENT_WITH_DEPTH,
                             webdavSearchDepthLimit = 3,

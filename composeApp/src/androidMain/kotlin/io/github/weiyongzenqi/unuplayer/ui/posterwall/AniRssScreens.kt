@@ -76,6 +76,7 @@ import io.github.weiyongzenqi.unuplayer.anirss.AniRssRepository
 import io.github.weiyongzenqi.unuplayer.anirss.AniRssServerProfile
 import io.github.weiyongzenqi.unuplayer.anirss.AniRssSubscription
 import io.github.weiyongzenqi.unuplayer.bangumi.bangumiImageModel
+import io.github.weiyongzenqi.unuplayer.bangumi.gatewayThumbnailUrl
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.platform.AppNotif
 import io.github.weiyongzenqi.unuplayer.schedule.ScheduleEntry
@@ -99,6 +100,11 @@ internal fun AniRssSubscriptionManager(
     var operationId by remember { mutableStateOf<String?>(null) }
     var operationError by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<AniRssSubscription?>(null) }
+    val scheduleEntriesBySubject = remember(scheduleEntries) {
+        buildMap {
+            scheduleEntries.forEach { entry -> putIfAbsent(entry.subjectId, entry) }
+        }
+    }
 
     fun runOperation(id: String, successMessage: String, block: suspend () -> Unit) {
         if (operationId != null) return
@@ -147,12 +153,10 @@ internal fun AniRssSubscriptionManager(
                 }
             }
             items(subscriptions, key = { it.id }) { subscription ->
-                val scheduleEntry = subscription.subjectId?.let { subjectId ->
-                    scheduleEntries.firstOrNull { it.subjectId == subjectId }
-                }
+                val scheduleEntry = subscription.subjectId?.let(scheduleEntriesBySubject::get)
                 val posterUrl = resolvePosterUrl(subscription.posterUrl ?: scheduleEntry?.posterUrl)
                 val posterModel = remember(posterUrl) {
-                    posterUrl?.let { url -> bangumiImageModel(context, url) }
+                    posterUrl?.let { url -> bangumiImageModel(context, gatewayThumbnailUrl(url, 180) ?: url) }
                 }
                 Card(
                     modifier = Modifier

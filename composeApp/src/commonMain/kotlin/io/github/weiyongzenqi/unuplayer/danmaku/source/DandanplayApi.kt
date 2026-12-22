@@ -1,6 +1,9 @@
 package io.github.weiyongzenqi.unuplayer.danmaku.source
 
 import io.github.weiyongzenqi.unuplayer.core.network.APP_USER_AGENT
+import io.github.weiyongzenqi.unuplayer.core.network.CloudflareProtection
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
+import io.github.weiyongzenqi.unuplayer.core.network.RequestPacing
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareRequest
@@ -80,8 +83,10 @@ class DandanplayApi(
         return execute(path, baseUrl + path, HttpMethod.Post, body)
     }
 
-    private suspend fun execute(path: String, url: String, method: HttpMethod, body: String? = null): String =
-        httpClient.prepareRequest(url) {
+    private suspend fun execute(path: String, url: String, method: HttpMethod, body: String? = null): String {
+        HostRateLimit.awaitUrl(url)
+        RequestPacing.awaitSlot(key = "dandan:${baseUrl.trimEnd('/')}", intervalMillis = MIN_REQUEST_INTERVAL_MS)
+        return httpClient.prepareRequest(url) {
             this.method = method
             authHeaders(path).forEach { (key, value) -> header(key, value) }
             body?.let {
@@ -90,11 +95,17 @@ class DandanplayApi(
             }
         }.execute { response ->
             if (!response.status.isSuccess()) {
+                val status = response.status.value
+                val headers = response.headers
+                HostRateLimit.recordResponse(url, status, headers)
                 val errorBody = readLimitedBody(response.bodyAsChannel(), ERROR_RESPONSE_LIMIT_BYTES)
-                throw RuntimeException("dandanplay HTTP ${response.status.value}: ${errorBody.take(300)}")
+                throw RuntimeException(
+                    "dandanplay HTTP $status${CloudflareProtection.diagnosticSuffix(status, headers)}: ${errorBody.take(300)}",
+                )
             }
             readLimitedBody(response.bodyAsChannel(), JSON_RESPONSE_LIMIT_BYTES)
         }
+    }
 
     private suspend fun readLimitedBody(channel: ByteReadChannel, limit: Int): String = try {
         var bytes = ByteArray(INITIAL_RESPONSE_BUFFER_BYTES.coerceAtMost(limit + 1))
@@ -154,20 +165,36 @@ class DandanplayApi(
     }
 
     fun resolveResourceUrl(value: String?): String? {
-        val target = value?.trim().orEmpty()
-        if (target.isEmpty()) return null
-        if (target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true)) {
-            return target
+        val target = value?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        if (useProxy) {
+            val absolute = when {
+                target.startsWith("http://", true) || target.startsWith("https://", true) -> target
+                target.startsWith("//") -> baseUrl.substringBefore("://", "https") + ":" + target
+                else -> null
+            }
+            if (absolute != null) {
+                return io.github.weiyongzenqi.unuplayer.bangumi.publicImageUrl(absolute) ?: absolute
+            }
+            // 相对路径(如 /cover.jpg)在代理模式下按弹弹图床路径交给网关 /asset/dd，
+            // 不能拼到代理根路径后误当成网关自身静态文件。
+            return io.github.weiyongzenqi.unuplayer.bangumi.gatewayAssetUrl(
+                source = "dd",
+                path = "/" + target.trimStart('/'),
+                base = baseUrl.trimEnd('/'),
+            )
         }
-        val scheme = baseUrl.substringBefore("://", missingDelimiterValue = "https")
-        if (target.startsWith("//")) return "$scheme:$target"
-        // 根相对 URL 必须保留 base 的路径段(统一网关代理端点带 /dandan 前缀, 剥掉即 404)
-        return baseUrl.trimEnd('/') + "/" + target.trimStart('/')
+        return when {
+            target.startsWith("http://", true) || target.startsWith("https://", true) -> target
+            target.startsWith("//") -> baseUrl.substringBefore("://", "https") + ":" + target
+            else -> baseUrl.trimEnd('/') + "/" + target.trimStart('/')
+        }
     }
 
     private companion object {
         const val JSON_RESPONSE_LIMIT_BYTES = 4 * 1024 * 1024
         const val ERROR_RESPONSE_LIMIT_BYTES = 16 * 1024
         const val INITIAL_RESPONSE_BUFFER_BYTES = 32 * 1024
+        // 网关 dd 默认 per-key 120/min；留少量余量。
+        const val MIN_REQUEST_INTERVAL_MS = 520L
     }
 }

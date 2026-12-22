@@ -1,7 +1,8 @@
 package io.github.weiyongzenqi.unuplayer.library
 
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
-import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
+import io.github.weiyongzenqi.unuplayer.core.network.CloudflareProtection
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
 import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 import io.github.weiyongzenqi.unuplayer.platform.LogLevel
 import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
@@ -13,9 +14,6 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 // 在线刮削远程图片下载(commonMain 接口)。
 //
@@ -94,6 +92,12 @@ object RemoteImageFetcher {
                 override val description: String get() = "HTTP $statusCode"
             }
 
+            /** Cloudflare 挑战/边缘异常：停止自动重试并带 cf-ray 排障。 */
+            data class CloudflareBlocked(val statusCode: Int, val cfRay: String?) : Reason {
+                override val description: String
+                    get() = "Cloudflare拦截(HTTP $statusCode${cfRay?.let { ", cf-ray=$it" }.orEmpty()})"
+            }
+
             /** 响应 Content-Type 不是 image 开头, 带实际类型。 */
             data class NotImageType(val contentType: String) : Reason {
                 override val description: String get() = "非图片类型($contentType)"
@@ -130,10 +134,9 @@ object RemoteImageFetcher {
         }
         var currentUrl = url
         repeat(MAX_REDIRECTS + 1) {
-            // 目标主机仍在退避期则先等待: 只等被限流的 CDN, 不拖累其它主机(FP3-13);
+            // 目标主机仍在共享退避期则先等待: 只等被限流的 CDN, 不拖累其它主机(FP3-13);
             // delay 可取消, 抢占/取消场景直接传播。
-            val waitMs = rateLimitBackoffRemainingMs(hostKeyOf(currentUrl))
-            if (waitMs > 0L) delay(waitMs.coerceAtMost(MAX_RATE_LIMIT_BACKOFF_SECONDS * 1000L))
+            HostRateLimit.awaitUrl(currentUrl)
             val result = runSuspendCatching {
                 httpClient.prepareGet(currentUrl) {
                     header(HttpHeaders.Accept, "image/avif,image/webp,image/png,image/jpeg")
@@ -146,14 +149,19 @@ object RemoteImageFetcher {
                         return@execute ImageFetchResult.Redirect(resolveRedirect(currentUrl, location))
                     }
                     if (!response.status.isSuccess()) {
+                        val status = response.status.value
+                        val headers = response.headers
                         response.bodyAsChannel().cancel(null)
-                        if (response.status.value == HTTP_TOO_MANY_REQUESTS) {
-                            recordRateLimitBackoff(
-                                host = hostKeyOf(currentUrl).orEmpty(),
-                                retryAfterSeconds = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull(),
+                        HostRateLimit.recordResponse(currentUrl, status, headers)
+                        if (CloudflareProtection.isBlocked(status, headers)) {
+                            return@execute ImageFetchResult.Failed(
+                                ImageFetchOutcome.Reason.CloudflareBlocked(
+                                    statusCode = status,
+                                    cfRay = CloudflareProtection.cfRay(headers),
+                                ),
                             )
                         }
-                        return@execute ImageFetchResult.Failed(ImageFetchOutcome.Reason.HttpError(response.status.value))
+                        return@execute ImageFetchResult.Failed(ImageFetchOutcome.Reason.HttpError(status))
                     }
                     val contentType = response.headers[HttpHeaders.ContentType].orEmpty().substringBefore(';').lowercase()
                     if (!contentType.startsWith("image/")) {
@@ -186,41 +194,21 @@ object RemoteImageFetcher {
         return ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.RedirectError("次数超限(>${MAX_REDIRECTS}次)"))
     }
 
-    // === 图片 CDN 限流(429)退避, 按主机隔离 ===
-    // 网关 /i 图片默认每 IP 240/min, 批量刮削后半段易整段撞 429; 命中后对该主机记录退避截止时间
-    // (Retry-After/默认30s/上限60s)。fetchImageDetailed 是唯一图片下载咽喉: 请求前按目标主机自延迟,
-    // 避免连环失败。按 host[:port] 区分主机(FP3-13): image.tmdb.org 的 429 不得拖慢网关 /i 等其它 CDN。
+    // === 图片 CDN 限流退避（委托进程级 HostRateLimit） ===
+    // 与网关 JSON、Coil 图片共用同一张按主机退避表；按 host[:port] 区分主机，
+    // image.tmdb.org 的 429 不会拖慢网关 /i 等其它 CDN。
 
-    private val rateLimitMutex = Mutex()
-    private val rateLimitUntilByHost = mutableMapOf<String, Long>()
-
-    private fun hostKeyOf(url: String): String? =
-        parseHttpUrl(url)?.authority?.lowercase()?.takeIf { it.isNotBlank() }
-
-    /** 命中 429 时按主机记录退避: Retry-After 秒数, 无/非法则默认 30s, 上限 60s。 */
-    private suspend fun recordRateLimitBackoff(host: String, retryAfterSeconds: Long?) {
-        if (host.isBlank()) return
-        val seconds = (retryAfterSeconds ?: DEFAULT_RATE_LIMIT_BACKOFF_SECONDS)
-            .coerceIn(1L, MAX_RATE_LIMIT_BACKOFF_SECONDS)
-        rateLimitMutex.withLock {
-            rateLimitUntilByHost[host] = platformTimeMillis() + seconds * 1000L
-        }
-    }
-
-    /** 指定主机(host[:port])的图片限流退避剩余毫秒; 未在退避期返回 0。 */
-    suspend fun rateLimitBackoffRemainingMs(host: String?): Long = rateLimitMutex.withLock {
-        if (host.isNullOrBlank()) return@withLock 0L
-        val deadline = rateLimitUntilByHost[host.lowercase()] ?: return@withLock 0L
-        (deadline - platformTimeMillis()).coerceAtLeast(0L)
-    }
+    /** 指定主机(host[:port] 或 URL)的图片限流退避剩余毫秒; 未在退避期返回 0。 */
+    suspend fun rateLimitBackoffRemainingMs(host: String?): Long =
+        HostRateLimit.remainingMillis(HostRateLimit.hostKey(host) ?: host)
 
     /** 按图片 URL 目标主机的退避剩余毫秒(URL 无法解析返回 0)。 */
     suspend fun rateLimitBackoffRemainingMsForUrl(url: String): Long =
-        rateLimitBackoffRemainingMs(hostKeyOf(url))
+        HostRateLimit.remainingMillisForUrl(url)
 
     /** 仅供测试: 清除进程级限流退避状态, 防止跨测试污染。 */
     internal suspend fun resetRateLimitBackoffForTest() {
-        rateLimitMutex.withLock { rateLimitUntilByHost.clear() }
+        HostRateLimit.resetForTest()
     }
 
     internal fun resolveRedirect(baseUrl: String, location: String?): String? {
@@ -331,8 +319,6 @@ object RemoteImageFetcher {
     private const val INITIAL_IMAGE_READ_BUFFER_SIZE = 64 * 1024
     private const val MAX_REDIRECTS = 3
     private const val HTTP_TOO_MANY_REQUESTS = 429
-    private const val DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 30L
-    private const val MAX_RATE_LIMIT_BACKOFF_SECONDS = 60L
 }
 
 /**
@@ -346,8 +332,9 @@ internal suspend fun logFetchFailure(
 ) {
     if (logger == null) return
     val rateLimitNote = if (
-        reason is RemoteImageFetcher.ImageFetchOutcome.Reason.HttpError &&
-        reason.statusCode == HTTP_TOO_MANY_REQUESTS
+        (reason is RemoteImageFetcher.ImageFetchOutcome.Reason.HttpError &&
+            reason.statusCode == HTTP_TOO_MANY_REQUESTS) ||
+        reason is RemoteImageFetcher.ImageFetchOutcome.Reason.CloudflareBlocked
     ) {
         val remaining = RemoteImageFetcher.rateLimitBackoffRemainingMsForUrl(remoteUrl)
         ", 限流退避剩余=${remaining}ms"

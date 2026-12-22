@@ -50,6 +50,7 @@ class SettingsRepositoryImpl(
     private val updateMutex = Mutex()
     private val loadMutex = Mutex()
     private var appSecretLoadFailed = false
+    private var gatewayKeyLoadFailed = false
     private var pendingSettings: SettingsState? = null
 
     /**
@@ -79,8 +80,17 @@ class SettingsRepositoryImpl(
             if (_loadState.value != SettingsLoadState.Loaded) return@withLock
             val old = _state.value
             val transformed = transform(old)
+            // 连接字段格式校验/规范化同步执行：非法值抛 IllegalArgumentException，界面与测试在调用侧捕获。
+            // 规范化失败不进入 saveSettings；持久化写失败才置 writeFailure 并保留旧状态。
             val new = transformed.copy(
                 bangumiDataSource = transformed.bangumiDataSource.normalizedForUse(),
+                gatewayPreferredIps = if (old.gatewayPreferredIps != transformed.gatewayPreferredIps || old.gatewayIpv6Enabled != transformed.gatewayIpv6Enabled)
+                    io.github.weiyongzenqi.unuplayer.core.network.normalizeGatewayPreferredIps(transformed.gatewayPreferredIps, transformed.gatewayIpv6Enabled)
+                    else transformed.gatewayPreferredIps,
+                gatewayBaseUrl = if (old.gatewayBaseUrl != transformed.gatewayBaseUrl)
+                    io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.normalizeGatewayBaseUrl(transformed.gatewayBaseUrl)
+                    else transformed.gatewayBaseUrl,
+                gatewayApiKey = transformed.gatewayApiKey.trim(),
             )
             try {
                 saveSettings(old, new)
@@ -132,6 +142,27 @@ class SettingsRepositoryImpl(
 
     override suspend fun awaitLoaded() = loadComplete.await()
 
+    override fun updateInBackground(transform: (SettingsState) -> SettingsState) {
+        scope.launch {
+            try {
+                update(transform)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                // 持久化失败由 update 置 writeFailure；调用侧校验异常也必须显式暴露，
+                // 不能让后台提交静默失败，同时不把异常变成未捕获崩溃。
+                updateMutex.withLock {
+                    if (pendingSettings == null) {
+                        _writeFailure.value = SettingsWriteFailure(
+                            message = "设置保存失败（${error::class.simpleName ?: "未知错误"}），原设置已保留",
+                            retryAvailable = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     override suspend fun retryLoad() {
         loadFromStorage()
     }
@@ -139,6 +170,11 @@ class SettingsRepositoryImpl(
     override suspend fun useDefaultsAfterLoadFailure() {
         updateMutex.withLock {
             if (_loadState.value !is SettingsLoadState.Failed) return@withLock
+            if (gatewayKeyLoadFailed) {
+                try { secretStorage.remove(GATEWAY_API_KEY); gatewayKeyLoadFailed = false }
+                catch (error: CancellationException) { throw error }
+                catch (_: Throwable) { _loadState.value = SettingsLoadState.Failed("网关密钥清理失败"); return@withLock }
+            }
             if (appSecretLoadFailed) {
                 try {
                     secretStorage.remove(DANDANPLAY_APP_SECRET_KEY)
@@ -151,6 +187,9 @@ class SettingsRepositoryImpl(
                     return@withLock
                 }
             }
+            io.github.weiyongzenqi.unuplayer.core.network.applyGatewayConnectionOptions(
+                io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionOptions(), "",
+            )
             _state.value = SettingsState()
             _loadState.value = SettingsLoadState.Loaded
         }
@@ -161,14 +200,25 @@ class SettingsRepositoryImpl(
             updateMutex.withLock {
                 val previousLoadState = _loadState.value
                 val previousAppSecretLoadFailed = appSecretLoadFailed
+                val previousGatewayKeyLoadFailed = gatewayKeyLoadFailed
                 _loadState.value = SettingsLoadState.Loading
                 appSecretLoadFailed = false
+                gatewayKeyLoadFailed = false
                 try {
                     val loaded = loadSettings()
+                    io.github.weiyongzenqi.unuplayer.core.network.applyGatewayConnectionOptions(
+                        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionOptions(
+                            loaded.gatewayPreferredIps,
+                            loaded.gatewayIpv6Enabled,
+                            loaded.gatewayBaseUrl,
+                        ),
+                        loaded.gatewayApiKey,
+                    )
                     _state.value = loaded
                     _loadState.value = SettingsLoadState.Loaded
                 } catch (error: CancellationException) {
                     appSecretLoadFailed = previousAppSecretLoadFailed
+                    gatewayKeyLoadFailed = previousGatewayKeyLoadFailed
                     _loadState.value = previousLoadState
                     throw error
                 } catch (error: Throwable) {
@@ -184,6 +234,10 @@ class SettingsRepositoryImpl(
         val snapshot = storage.readSnapshot()
         val settings = loadMainSettings(snapshot).copy(
             bangumiDataSource = loadBangumiSourceSettings(snapshot),
+            gatewayApiKey = try {
+                secretStorage.getString(GATEWAY_API_KEY).orEmpty()
+            } catch (error: CancellationException) { throw error }
+            catch (error: Throwable) { gatewayKeyLoadFailed = true; throw error },
         )
         clearLegacyTmdbCredentials(snapshot)
         return migrateFlippedDefaults(settings, snapshot)
@@ -345,6 +399,13 @@ class SettingsRepositoryImpl(
 
         return SettingsState(
             recognizeAnime = readBoolean("recognizeAnime", true),
+            gatewayPreferredIps = readString("gatewayPreferredIps", "").orEmpty().take(2048),
+            gatewayIpv6Enabled = readBoolean("gatewayIpv6Enabled", false),
+            gatewayBaseUrl = runCatching {
+                io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.normalizeGatewayBaseUrl(
+                    readString("gatewayBaseUrl", "").orEmpty(),
+                )
+            }.getOrDefault(""),
             hwdec = readString("hwdec", defaultHwdec()) ?: defaultHwdec(),
             audioOutput = readString("audioOutput", defaultAudioOutput()) ?: defaultAudioOutput(),
             hdrMode = readString("hdrMode", "AUTO").let { stored ->
@@ -397,15 +458,12 @@ class SettingsRepositoryImpl(
                 ?: ScrapeTriggerMode.LAZY.name,
             scrapeConcurrency = (readString("scrapeConcurrency", "1")?.toIntOrNull() ?: 1).coerceIn(1, 4),
             scrapeUniqueAutoApply = readBoolean("scrapeUniqueAutoApply", true),
-            bgmIdQuickMatch = readBoolean("bgmIdQuickMatch", true),
-            bgmIdMatchPattern = readString("bgmIdMatchPattern", "bgm(id)?[=-](\\d+)") ?: "bgm(id)?[=-](\\d+)",
             danmakuMatchPriority = migrateDanmakuMatchPriority(
                 stored = readString("danmakuMatchPriority", null),
                 legacyTmdbIdQuickMatch = readBoolean("tmdbIdQuickMatch", true),
                 legacyHashFallback = danmaku.hashFallback,
             ),
             tmdbIdMatchPattern = readString("tmdbIdMatchPattern", "tmdb(id)?[=-](\\d+)") ?: "tmdb(id)?[=-](\\d+)",
-            episodeOffsetEnabled = readBoolean("episodeOffsetEnabled", false),
             dandanplayAppId = danmaku.appId,
             dandanplayAppSecret = danmaku.appSecret,
             dandanplayUseProxy = danmaku.useProxy,
@@ -549,55 +607,52 @@ class SettingsRepositoryImpl(
     }
 
     private suspend fun saveSettings(old: SettingsState, s: SettingsState) {
-        val secretChanged = old.dandanplayAppSecret != s.dandanplayAppSecret
-        val preparedSecret = if (secretChanged && secretStorage is EncryptedSecretStorage) {
-            secretStorage.prepareMutationFor(
-                targetStorage = storage,
-                key = DANDANPLAY_APP_SECRET_KEY,
-                value = s.dandanplayAppSecret.takeIf { it.isNotEmpty() },
-            )
-        } else {
-            null
+        require(s.gatewayApiKey.isEmpty() || s.gatewayApiKey.length in 16..256 && s.gatewayApiKey.all { it.code in 33..126 }) {
+            "网关密钥需为 16~256 个可见 ASCII 字符"
         }
-
-        if (preparedSecret != null) {
+        val changes = listOf(
+            Triple(DANDANPLAY_APP_SECRET_KEY, old.dandanplayAppSecret, s.dandanplayAppSecret),
+            Triple(GATEWAY_API_KEY, old.gatewayApiKey, s.gatewayApiKey),
+        ).filter { it.second != it.third }
+        val encrypted = secretStorage as? EncryptedSecretStorage
+        val prepared = changes.map { (key, _, value) ->
+            encrypted?.prepareMutationFor(storage, key, value.takeIf(String::isNotEmpty))
+        }
+        if (prepared.all { it != null }) {
             storage.edit {
-                preparedSecret.applyTo(this)
+                prepared.forEach { it!!.applyTo(this) }
                 writeSettingsToBatch(s)
             }
+            flipDefaultsMigrationPending = false
             return
         }
-
+        val attempted = mutableListOf<Triple<String, String, String>>()
         try {
-            if (secretChanged) updateSecret(s.dandanplayAppSecret)
+            changes.forEach { change ->
+                attempted += change
+                writeSecret(change.first, change.third)
+            }
             storage.edit { writeSettingsToBatch(s) }
             flipDefaultsMigrationPending = false
         } catch (error: Throwable) {
-            if (secretChanged) {
-                val restoreFailure = withContext(NonCancellable) {
-                    try {
-                        updateSecret(old.dandanplayAppSecret)
-                        null
-                    } catch (restoreError: Throwable) {
-                        restoreError
-                    }
+            withContext(NonCancellable) {
+                attempted.asReversed().forEach { (key, before, _) ->
+                    try { writeSecret(key, before) } catch (restoreError: Throwable) { error.addSuppressed(restoreError) }
                 }
-                if (restoreFailure != null) error.addSuppressed(restoreFailure)
             }
             throw error
         }
     }
 
-    private suspend fun updateSecret(value: String) {
-        if (value.isEmpty()) {
-            secretStorage.remove(DANDANPLAY_APP_SECRET_KEY)
-        } else {
-            secretStorage.putString(DANDANPLAY_APP_SECRET_KEY, value)
-        }
+    private suspend fun writeSecret(key: String, value: String) {
+        if (value.isEmpty()) secretStorage.remove(key) else secretStorage.putString(key, value)
     }
 
     private fun StorageBatch.writeSettingsToBatch(s: SettingsState) {
             putBoolean("recognizeAnime", s.recognizeAnime)
+            putString("gatewayPreferredIps", s.gatewayPreferredIps)
+            putBoolean("gatewayIpv6Enabled", s.gatewayIpv6Enabled)
+            putString("gatewayBaseUrl", s.gatewayBaseUrl)
             putString("bangumiSourcePreset", s.bangumiDataSource.preset.name)
             putString("bangumiCustomSiteBaseUrl", s.bangumiDataSource.customSiteBaseUrl)
             putString("bangumiCustomApiBaseUrl", s.bangumiDataSource.customApiBaseUrl)
@@ -656,11 +711,8 @@ class SettingsRepositoryImpl(
             putString("scrapeTriggerMode", s.scrapeTriggerMode)
             putString("scrapeConcurrency", s.scrapeConcurrency.coerceIn(1, 4).toString())
             putBoolean("scrapeUniqueAutoApply", s.scrapeUniqueAutoApply)
-            putBoolean("bgmIdQuickMatch", s.bgmIdQuickMatch)
-            putString("bgmIdMatchPattern", s.bgmIdMatchPattern)
             putString("danmakuMatchPriority", s.danmakuMatchPriority.joinToString(","))
             putString("tmdbIdMatchPattern", s.tmdbIdMatchPattern)
-            putBoolean("episodeOffsetEnabled", s.episodeOffsetEnabled)
             putString("dandanplayAppId", s.dandanplayAppId)
             remove(LEGACY_DANDANPLAY_APP_SECRET_KEY)
             putBoolean("dandanplayUseProxy", s.dandanplayUseProxy)
@@ -716,6 +768,7 @@ class SettingsRepositoryImpl(
 
     private companion object {
         const val MAX_BANGUMI_ACCEPTANCE_IDENTITY_LENGTH = 4096
+        const val GATEWAY_API_KEY = "gatewayApiKey"
         const val DANDANPLAY_APP_SECRET_KEY = "dandanplayAppSecret"
         const val LEGACY_DANDANPLAY_APP_SECRET_KEY = "dandanplayAppSecret"
         const val LEGACY_TMDB_ACCESS_TOKEN_KEY = "tmdbAccessToken"

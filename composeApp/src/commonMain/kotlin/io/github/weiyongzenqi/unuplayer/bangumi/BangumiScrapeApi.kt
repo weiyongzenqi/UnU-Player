@@ -68,8 +68,9 @@ class BangumiScrapeApi(
     /** 获取条目全量(含 images/infobox/tags/rating)。404 返回 null。 */
     suspend fun getSubject(subjectId: Long): BangumiScrapeSubject? {
         if (subjectId <= 0) return null
-        val body = gateway?.let { g -> g.subject(subjectId, allowNotFound = true) }
-            ?: executeJson(path = "/v0/subjects/$subjectId", allowNotFound = true) ?: return null
+        val body = if (gateway != null) gateway.subject(subjectId, allowNotFound = true)
+            else executeJson(path = "/v0/subjects/$subjectId", allowNotFound = true)
+        if (body == null) return null
         val dto = json.decodeFromString(BangumiScrapeSubjectDto.serializer(), body)
         return dto.takeIf { it.type == BANGUMI_ANIME_TYPE }
             ?.toSubject(BangumiSubjectSource.ID_LOOKUP)
@@ -144,7 +145,7 @@ class BangumiScrapeApi(
             date = date,
             summary = summary,
             rating = rating?.score?.takeIf { it > 0.0 },
-            posterUrl = images?.large?.takeIf { it.isNotBlank() } ?: images?.common,
+            posterUrl = (images?.large?.takeIf { it.isNotBlank() } ?: images?.common)?.let { gateway?.imageUrl(it) ?: it },
             tags = tags.mapNotNull { it.name.takeIf { n -> n.isNotBlank() } }.distinct(),
             studios = infoboxStudioNames(infobox),
             episodeCount = total_episodes ?: eps,

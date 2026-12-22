@@ -59,6 +59,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import io.github.weiyongzenqi.unuplayer.bangumi.bangumiImageModel
+import io.github.weiyongzenqi.unuplayer.bangumi.gatewayThumbnailUrl
 import io.github.weiyongzenqi.unuplayer.bangumi.resolveImageUrl
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
@@ -102,6 +103,10 @@ internal fun OnlineAnimeSearchDialog(
     val endpoints = settings.bangumiEndpoints()
 
     fun search(requestedQuery: String = state.query) {
+        if (!settings.recognizeAnime) {
+            state.error = io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
+            return
+        }
         val keyword = requestedQuery.trim()
         if (keyword.isEmpty() || state.searching || selectionBusy) return
         state.query = keyword
@@ -279,9 +284,9 @@ internal fun OnlineAnimeSearchDialog(
                             }
                         }
                         items(state.results, key = { it.subjectId }) { entry ->
-                            val posterUrl = endpoints.resolveImageUrl(entry.posterUrl)
+                            val posterUrl = endpoints.resolveImageUrl(entry.posterUrl, settings.dandanplayUseProxy)
                             val posterModel = remember(posterUrl) {
-                                posterUrl?.let { url -> bangumiImageModel(context, url) }
+                                posterUrl?.let { url -> bangumiImageModel(context, gatewayThumbnailUrl(url, 200) ?: url) }
                             }
                             Card(
                                 modifier = Modifier

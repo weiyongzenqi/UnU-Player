@@ -15,7 +15,15 @@ internal object TmdbGatewayConfig {
         "5f434347440d18184259425056435240564e1907000506070705194f4e4d18435a5355"
 
 
-    fun baseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
+    fun builtinBaseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
 
-    fun apiKey(): String = decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+    fun baseUrl(): String = io.github.weiyongzenqi.unuplayer.core.network.GatewayEndpointResolver.resolve(
+        builtinBaseUrl(),
+        "/tmdb",
+    )
+
+    fun apiKey(): String =
+        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+            decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+        }
 }

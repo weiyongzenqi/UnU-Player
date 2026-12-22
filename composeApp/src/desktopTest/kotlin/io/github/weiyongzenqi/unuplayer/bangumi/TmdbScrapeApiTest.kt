@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
 import kotlinx.coroutines.runBlocking
 import java.net.InetSocketAddress
 import java.net.URI
@@ -292,6 +293,62 @@ class TmdbScrapeApiTest {
     }
 
     @Test
+    fun `429超大Retry-After取整不溢出`() = runBlocking {
+        withServer { serverUrl, server ->
+            server.createContext("/api/v1/tmdb/search/tv") { exchange ->
+                exchange.responseHeaders.add("Retry-After", "9223372036854775807")
+                exchange.respond(429, "{}")
+            }
+
+            val error = assertFailsWith<TmdbApiException> {
+                api(serverUrl).searchTv("Frieren")
+            }
+
+            assertEquals(9_223_372_036_854_775L, error.retryAfterSeconds)
+        }
+    }
+
+    @Test
+    fun `429写入共享退避且Cloudflare挑战带诊断后缀`() = runBlocking {
+        HostRateLimit.resetForTest { 0L }
+        try {
+            withServer { serverUrl, server ->
+                server.createContext("/api/v1/tmdb/search/tv") { exchange ->
+                    exchange.responseHeaders.add("Retry-After", "9")
+                    exchange.respond(429, "{}")
+                }
+
+                val error = assertFailsWith<TmdbApiException> {
+                    api(serverUrl).searchTv("Frieren")
+                }
+
+                assertTrue(error.message.orEmpty().contains("HTTP 429"))
+                assertEquals(
+                    9_000L,
+                    HostRateLimit.remainingMillisForUrl("$serverUrl/api/v1/tmdb/search/tv"),
+                )
+            }
+            withServer { serverUrl, server ->
+                server.createContext("/api/v1/tmdb/search/tv") { exchange ->
+                    exchange.responseHeaders.add("cf-mitigated", "challenge")
+                    exchange.responseHeaders.add("cf-ray", "9abc-SJC")
+                    exchange.respond(403, "{}")
+                }
+
+                val error = assertFailsWith<TmdbApiException> {
+                    api(serverUrl).searchTv("Frieren")
+                }
+
+                val message = error.message.orEmpty()
+                assertTrue(message.contains("Cloudflare 验证挑战"), message)
+                assertTrue(message.contains("cf-ray=9abc-SJC"), message)
+            }
+        } finally {
+            HostRateLimit.resetForTest()
+        }
+    }
+
+    @Test
     fun `成功响应超过一MiB上限会受控失败`() = runBlocking {
         withServer { serverUrl, server ->
             server.createContext("/api/v1/tmdb/search/tv") { exchange ->
@@ -307,11 +364,19 @@ class TmdbScrapeApiTest {
     }
 
     @Test
-    fun `图片CDN URL保持直连`() {
+    fun `图片默认走网关并保留尺寸兼容`() {
         assertEquals(
-            "https://image.tmdb.org/t/p/w500/s1.jpg",
+            gatewayAssetUrl("tmdb", "/t/p/w500/s1.jpg", "http://127.0.0.1:1"),
             api("http://127.0.0.1:1").imageUrl("/s1.jpg", "w500"),
         )
+    }
+
+    @Test
+    fun `默认尺寸为档位图且显式自定义图片基址保留`() {
+        // 落盘受 4 MiB 上限约束, 默认不能给原图; 需要原图的调用点显式传 "original"。
+        assertEquals(gatewayAssetUrl("tmdb", "/t/p/w780/s1.jpg", "http://127.0.0.1:1"), api("http://127.0.0.1:1").imageUrl("/s1.jpg"))
+        assertEquals(gatewayAssetUrl("tmdb", "/t/p/original/s1.jpg", "http://127.0.0.1:1"), api("http://127.0.0.1:1").imageUrl("/s1.jpg", "original"))
+        assertEquals("https://mirror.example.test/t/p/w780/s1.jpg", TmdbScrapeApi(imageBaseUrl = "https://mirror.example.test/t/p").imageUrl("/s1.jpg"))
     }
 
     @Test

@@ -1,6 +1,12 @@
 package io.github.weiyongzenqi.unuplayer.bangumi
 
 import io.github.weiyongzenqi.unuplayer.core.network.APP_USER_AGENT
+import io.github.weiyongzenqi.unuplayer.core.network.CloudflareProtection
+import io.github.weiyongzenqi.unuplayer.core.network.GatewayEndpointResolver
+import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
+import io.github.weiyongzenqi.unuplayer.core.network.RetryAfter
+import io.github.weiyongzenqi.unuplayer.core.network.isGatewayEndpointUrl
+import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.core.security.GATEWAY_CLIENT_MASK
 import io.github.weiyongzenqi.unuplayer.core.security.OBFUSCATED_GATEWAY_API_KEY_HEX
 import io.github.weiyongzenqi.unuplayer.core.security.decodeObfuscatedClientValue
@@ -14,7 +20,6 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
-import io.ktor.http.Url
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -39,16 +44,25 @@ internal object BangumiGatewayConfig {
         "5f434347440d18184259425056435240564e1907000506070705194f4e4d1855505a185e"
 
 
-    fun apiBaseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_API_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
+    fun builtinApiBaseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_API_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
 
-    fun imageBaseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_IMAGE_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
+    fun builtinImageBaseUrl(): String = decodeObfuscatedClientValue(OBFUSCATED_IMAGE_BASE_URL_HEX, GATEWAY_CLIENT_MASK)
 
-    fun apiKey(): String = decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+    fun apiBaseUrl(): String = GatewayEndpointResolver.resolve(builtinApiBaseUrl(), "/bgm")
+
+    fun imageBaseUrl(): String = GatewayEndpointResolver.resolve(builtinImageBaseUrl(), "/bgm/i")
+
+    fun apiKey(): String =
+        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+            decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
+        }
 }
 
 /** 网关 HTTP 错误(携带状态码); 继承 [BangumiApiException] 使现有刮削/目录错误路径无需适配。 */
-internal class BangumiGatewayHttpException(val statusCode: Int) :
-    BangumiApiException("Bangumi gateway HTTP $statusCode")
+internal class BangumiGatewayHttpException(
+    val statusCode: Int,
+    detail: String = "",
+) : BangumiApiException("Bangumi gateway HTTP $statusCode$detail")
 
 /** 网关 JSON 请求进程级节流门(FP3-4): 全网关实例/全部 API 类(刮削/评论/目录)共享。
  * 使用单调时钟和 275ms 留余量(约 218/min)，命中 429 时把 Retry-After 转成共享 deadline，
@@ -105,16 +119,25 @@ internal object BangumiGatewayRequestGate {
 /** GATEWAY 预设的传输端点: 中性短路由 + X-API-Key 鉴权头。 */
 class BangumiGatewayEndpoint(
     private val httpClient: HttpClient = createStrictHttpClient(),
-    baseUrl: String = BangumiGatewayConfig.apiBaseUrl(),
-    private val apiKey: String = BangumiGatewayConfig.apiKey(),
+    baseUrl: String? = null,
+    private val apiKey: String? = null,
 ) {
-    private val base = baseUrl.trimEnd('/')
+    private val baseOverride = baseUrl
+    private val base: String get() = (baseOverride ?: BangumiGatewayConfig.apiBaseUrl()).trimEnd('/')
+    private val key: String get() = apiKey ?: BangumiGatewayConfig.apiKey()
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
         coerceInputValues = true
         explicitNulls = false
         encodeDefaults = true
+    }
+
+    fun imageUrl(value: String): String {
+        val url = runCatching { io.ktor.http.Url(value) }.getOrNull() ?: return value
+        return if (url.host.equals("lain.bgm.tv", true) && url.user == null && url.password == null &&
+            url.protocol.name in setOf("https", "http") && url.port == url.protocol.defaultPort && '#' !in value
+        ) base + "/i" + url.encodedPath + (if (url.encodedQuery.isEmpty()) "" else "?" + url.encodedQuery) else value
     }
 
     /** POST /q: type=2 过滤由网关固定注入, limit/offset 走请求体(与官方 query 参数形态不同)。 */
@@ -206,11 +229,13 @@ class BangumiGatewayEndpoint(
     ): String {
         // 进程级节流门: 所有 BangumiGatewayEndpoint 实例(刮削/评论/目录)共享单调时钟窗口。
         BangumiGatewayRequestGate.awaitRequestSlot()
-        return httpClient.prepareRequest(base + path) {
+        val requestUrl = base + path
+        HostRateLimit.awaitUrl(requestUrl)
+        return httpClient.prepareRequest(requestUrl) {
             this.method = method
             header(HttpHeaders.Accept, ContentType.Application.Json.toString())
             header(HttpHeaders.UserAgent, USER_AGENT)
-            header("X-API-Key", apiKey)
+            header("X-API-Key", key)
             parameters.forEach { (name, value) -> parameter(name, value) }
             body?.let {
                 header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
@@ -218,12 +243,16 @@ class BangumiGatewayEndpoint(
             }
         }.execute { response ->
             if (!response.status.isSuccess()) {
-                val retryAfter = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()
+                val status = response.status.value
+                val headers = response.headers
+                val retryHeader = headers[HttpHeaders.RetryAfter]
                 response.bodyAsChannel().cancel(null)
-                if (response.status.value == HTTP_TOO_MANY_REQUESTS) {
-                    BangumiGatewayRequestGate.recordRateLimit(retryAfter)
+                if (status == HTTP_TOO_MANY_REQUESTS || !retryHeader.isNullOrBlank()) {
+                    val retrySeconds = RetryAfter.secondsUntil(retryHeader, platformTimeMillis())
+                    BangumiGatewayRequestGate.recordRateLimit(retrySeconds)
                 }
-                throw BangumiGatewayHttpException(response.status.value)
+                HostRateLimit.recordResponse(requestUrl, status, headers)
+                throw BangumiGatewayHttpException(status, CloudflareProtection.diagnosticSuffix(status, headers))
             }
             readLimitedJson(response.bodyAsChannel(), maxBytes)
         }
@@ -247,32 +276,17 @@ private data class GatewaySearchRequest(
     val sort: String = "match",
 )
 
-/** 图片等静态资源请求的网关鉴权头：同源 Gateway `/i` 同时要求应用 UA 与 X-API-Key。 */
-internal fun gatewayImageAuthHeaders(url: String): Map<String, String> {
-    val origin = httpOrigin(url) ?: return emptyMap()
-    val gatewayOrigins = listOfNotNull(
-        httpOrigin(BangumiGatewayConfig.apiBaseUrl()),
-        httpOrigin(BangumiGatewayConfig.imageBaseUrl()),
-    )
-    return if (origin in gatewayOrigins) {
+/** 网关资源（完整 origin + 已知模块路径前缀，与严格抓取/并发判定一致）的鉴权头。 */
+internal fun gatewayImageAuthHeaders(url: String): Map<String, String> =
+    if (isGatewayEndpointUrl(url)) {
         mapOf(
             HttpHeaders.UserAgent to APP_USER_AGENT,
             "X-API-Key" to BangumiGatewayConfig.apiKey(),
         )
     } else emptyMap()
-}
 
 /** 所有 Bangumi 图片下载都使用的请求头，官方源也必须带应用 UA。 */
 internal fun bangumiImageRequestHeaders(url: String): Map<String, String> = buildMap {
     put(HttpHeaders.UserAgent, APP_USER_AGENT)
     putAll(gatewayImageAuthHeaders(url))
-}
-
-private data class HttpOrigin(val scheme: String, val host: String, val port: Int)
-
-private fun httpOrigin(url: String): HttpOrigin? {
-    val parsed = runCatching { Url(url) }.getOrNull() ?: return null
-    val scheme = parsed.protocol.name.lowercase()
-    if (scheme != "http" && scheme != "https") return null
-    return HttpOrigin(scheme, parsed.host.lowercase(), parsed.port)
 }

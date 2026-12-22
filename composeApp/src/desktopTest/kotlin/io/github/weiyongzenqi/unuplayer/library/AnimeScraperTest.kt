@@ -28,10 +28,12 @@ import org.sqlite.SQLiteDataSource
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import io.github.weiyongzenqi.unuplayer.bangumi.gatewayAssetUrl
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -886,6 +888,65 @@ class AnimeScraperTest {
                 assertEquals("规范番剧名", tmdbQueries.last())
                 assertEquals(777L, repo.getShowByPath(libraryId, showPath)?.tmdb_id)
                 assertNull(repo.getTmdbAutoMatchFailure(libraryId, showPath))
+            }
+        }
+    }
+
+    @Test
+    fun `取消旧标题搜索后规范标题TMDB失败仍返回可重试Partial而非取消`() = runBlocking {
+        withServer { serverUrl, server ->
+            val tmdbQueries = CopyOnWriteArrayList<String>()
+            server.createContext("/v0/search/subjects") { exchange ->
+                exchange.respond(
+                    200,
+                    """{"data":[{"id":99,"type":2,"name":"Canonical Name","name_cn":"规范番剧名","date":"2024-01-01"}]}""",
+                )
+            }
+            server.createContext("/v0/subjects/99") { exchange ->
+                exchange.respond(
+                    200,
+                    """{"id":99,"type":2,"name":"Canonical Name","name_cn":"规范番剧名","date":"2024-01-01",
+                        "summary":"部级简介","rating":{"score":8.5,"total":10},"images":{},"eps":2}""",
+                )
+            }
+            server.createContext("/v0/episodes") { exchange ->
+                exchange.respond(
+                    200,
+                    """{"data":[
+                        {"id":9001,"type":0,"sort":1,"name_cn":"第一集","airdate":"2024-01-01"},
+                        {"id":9002,"type":0,"sort":2,"name_cn":"第二集","airdate":"2024-01-08"}
+                    ],"total":2}""",
+                )
+            }
+            server.createContext("/api/v1/tmdb/search/tv") { exchange ->
+                val query = exchange.requestURI.rawQuery
+                    ?.split('&')
+                    ?.firstOrNull { it.startsWith("query=") }
+                    ?.substringAfter('=')
+                    ?.let { URLDecoder.decode(it, "UTF-8") }
+                if (query != null) tmdbQueries += query
+                if (query == "规范番剧名") {
+                    exchange.respond(500, """{"error":{"code":"UPSTREAM","message":"upstream down"}}""")
+                } else {
+                    exchange.respond(200, """{"candidates":[]}""")
+                }
+            }
+            withDb(showFolderName = "测试番剧别名", showTitle = "测试番剧别名") { repo, libraryId, showPath, _ ->
+                val scraper = AnimeScraper(
+                    dandanplay = null,
+                    bangumi = BangumiScrapeProvider(
+                        BangumiScrapeApi(baseUrl = serverUrl, httpClient = testClient()),
+                    ),
+                    downloader = FakeDownloader(),
+                    repo = repo,
+                    tmdb = TmdbScrapeApi("test-token", testClient(), serverUrl),
+                )
+
+                val outcome = scraper.scrapeAuto(libraryOf(libraryId), showPath)
+
+                assertIs<AnimeScraper.AutoScrapeOutcome.Partial>(outcome)
+                assertTrue(tmdbQueries.any { it == "测试番剧别名" }, "初始文件夹标题搜索应已发出: $tmdbQueries")
+                assertTrue(tmdbQueries.contains("规范番剧名"), "应尝试规范标题搜索: $tmdbQueries")
             }
         }
     }
@@ -2102,7 +2163,7 @@ class AnimeScraperTest {
                 // 部级 meta: 宽幅头图 backdrop 落库
                 val showMeta = repo.getOnlineMeta(libraryId, showPath, seasonNumber = 0)!!
                 assertEquals(777L, showMeta.tmdb_id)
-                assertEquals("https://image.tmdb.org/t/p/w1280/bd.jpg", showMeta.remote_fanart_url)
+                assertEquals(gatewayAssetUrl("tmdb", "/t/p/w1280/bd.jpg", serverUrl), showMeta.remote_fanart_url)
                 assertEquals("/cache/online-scrape/${libraryId}-backdrop.jpg", showMeta.local_fanart_path)
 
                 // 季级 meta: 剧集剧照 thumbPath 落库
@@ -3781,8 +3842,8 @@ class AnimeScraperTest {
                 )
                 assertEquals(
                     listOf(
-                        "https://image.tmdb.org/t/p/w500/e12.jpg",
-                        "https://image.tmdb.org/t/p/w500/e13.jpg",
+                        gatewayAssetUrl("tmdb", "/t/p/w500/e12.jpg", serverUrl),
+                        gatewayAssetUrl("tmdb", "/t/p/w500/e13.jpg", serverUrl),
                     ),
                     downloader.calls.map { it.second },
                     "只有读取 TMDB 图片时才换算为 E12/E13",
@@ -4035,7 +4096,7 @@ class AnimeScraperTest {
                 assertEquals(
                     listOf(12, 14, 15),
                     downloader.calls.map { (_, url) ->
-                        Regex("/e(\\d+)\\.jpg$").find(url)?.groupValues?.get(1)?.toInt()
+                        Regex("/e(\\d+)\\.jpg$").find(io.ktor.http.Url(url).parameters["path"] ?: io.ktor.http.Url(url).encodedPath)?.groupValues?.get(1)?.toInt()
                     },
                     "显式分段映射成立后不能继续信任 Ani-RSS 按本地 E01 生成的错误 NFO 集照",
                 )
@@ -4129,7 +4190,7 @@ class AnimeScraperTest {
                 assertEquals(
                     listOf("s2e1", "s2e2"),
                     downloadedUrls.mapNotNull { (_, url) ->
-                        Regex("/(s2e\\d+)\\.jpg$").find(url)?.groupValues?.get(1)
+                        Regex("/(s2e\\d+)\\.jpg$").find(io.ktor.http.Url(url).parameters["path"] ?: io.ktor.http.Url(url).encodedPath)?.groupValues?.get(1)
                     },
                     "只下载 E2/E3 对应的 TMDB 集照, E1(先行篇)保持无图回退本地",
                 )
@@ -4741,7 +4802,7 @@ class AnimeScraperTest {
                 assertIs<AnimeScraper.AutoScrapeOutcome.Done>(outcome)
                 val seasonMeta = assertNotNull(repo.getOnlineMeta(libraryId, showPath, 1))
                 assertEquals(
-                    "https://image.tmdb.org/t/p/w500/season1-poster.jpg",
+                    gatewayAssetUrl("tmdb", "/t/p/w500/season1-poster.jpg", serverUrl),
                     seasonMeta.remote_poster_url,
                     "季级 meta 应写入 TMDB 季海报完整 URL",
                 )
@@ -4751,7 +4812,7 @@ class AnimeScraperTest {
                     "下载成功后应写入本地缓存路径",
                 )
                 assertEquals(
-                    listOf("https://image.tmdb.org/t/p/w500/season1-poster.jpg"),
+                    listOf(gatewayAssetUrl("tmdb", "/t/p/w500/season1-poster.jpg", serverUrl)),
                     downloader.urlsFor("season1.jpg"),
                 )
             }
@@ -4851,7 +4912,7 @@ class AnimeScraperTest {
 
                 val seasonMeta = assertNotNull(repo.getOnlineMeta(libraryId, showPath, 1))
                 assertEquals(
-                    "https://image.tmdb.org/t/p/w500/tv-poster.jpg",
+                    gatewayAssetUrl("tmdb", "/t/p/w500/tv-poster.jpg", serverUrl),
                     seasonMeta.remote_poster_url,
                     "季响应无海报时应回退 TV 海报",
                 )
