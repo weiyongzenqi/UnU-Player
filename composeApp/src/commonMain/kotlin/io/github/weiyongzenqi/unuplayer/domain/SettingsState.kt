@@ -52,10 +52,10 @@ enum class PlaybackEndBehavior(val label: String) {
 enum class ScrapeTriggerMode(val label: String) {
     /** 打开详情页自动尝试刮该部缺项(默认; 单部恒并发 1)。 */
     LAZY("详情页"),
-    /** 扫描完成后批量自动刮该库"缺元数据"番剧(走全局并发)。 */
-    SCAN_ALL("扫描后全补"),
-    /** 仅 ANCHOR 模式番剧批量自动刮。 */
-    SCAN_ANCHOR_ONLY("仅 ANCHOR"),
+    /** 锚点库扫描后补缺，包含只有简介或 TMDB 身份缺失的番剧。 */
+    SCAN_ALL("扫描后全面补"),
+    /** 锚点库扫描后批量补基础信息，保留旧名称兼容持久化设置。 */
+    SCAN_ANCHOR_ONLY("扫描后基础补"),
 }
 
 data class BangumiDataSourceSettings(

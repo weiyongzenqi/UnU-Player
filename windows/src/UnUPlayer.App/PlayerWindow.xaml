@@ -1,0 +1,511 @@
+<Window
+    x:Class="UnUPlayer.App.PlayerWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:player="using:UnUPlayer.App.Player"
+    xmlns:library="using:UnUPlayer.App.Library"
+    xmlns:media="using:UnUPlayer.App.Media">
+
+    <player:PlaybackCursorHost x:Name="Root" Background="#05070B" RequestedTheme="Dark" IsTabStop="True" Loaded="Root_Loaded"
+          KeyDown="Root_KeyDown" SizeChanged="Root_SizeChanged" AllowDrop="True"
+          DragOver="Root_DragOver" Drop="Root_Drop">
+        <Grid.Resources>
+            <Style x:Key="TransportButton" TargetType="Button">
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="Foreground" Value="White"/>
+                <Setter Property="BorderThickness" Value="0"/>
+                <Setter Property="CornerRadius" Value="8"/>
+                <Setter Property="Padding" Value="0"/>
+                <Setter Property="MinWidth" Value="0"/>
+                <Setter Property="Width" Value="38"/>
+                <Setter Property="Height" Value="36"/>
+            </Style>
+        </Grid.Resources>
+        <SwapChainPanel x:Name="VideoPanel" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                        SizeChanged="VideoPanel_SizeChanged" CompositionScaleChanged="VideoPanel_CompositionScaleChanged"
+                        Tapped="VideoPanel_Tapped" DoubleTapped="VideoPanel_DoubleTapped"/>
+
+        <Border x:Name="TopBar" VerticalAlignment="Top" Padding="18,10,0,22" IsHitTestVisible="False">
+            <TextBlock x:Name="TitleText" Text="UnU-Player 播放器" Foreground="White" FontSize="15"
+                       FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+        </Border>
+        <Grid x:Name="PlayerDragRegion" Height="36" VerticalAlignment="Top" Background="Transparent"/>
+        <Border x:Name="PerformanceHint" Visibility="Collapsed" IsHitTestVisible="False"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,48,12,0"
+                Background="#BA0B1018" CornerRadius="6" Padding="9,4">
+            <TextBlock x:Name="PerformanceText" FontSize="12" Foreground="White" TextTrimming="CharacterEllipsis"/>
+        </Border>
+        <Border x:Name="BufferHint" Visibility="Collapsed" IsHitTestVisible="False" HorizontalAlignment="Center"
+                VerticalAlignment="Center" Background="#C6111723" CornerRadius="22" Padding="18,10">
+            <TextBlock x:Name="BufferText" Text="正在缓冲…" FontSize="15"/>
+        </Border>
+        <Border x:Name="RightHoldHint" Visibility="Collapsed" IsHitTestVisible="False" HorizontalAlignment="Center"
+                VerticalAlignment="Top" Margin="0,52,0,0" CornerRadius="18" Background="#CC111723" Padding="16,7">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon Glyph="&#xEB9D;" FontSize="17"/>
+                <TextBlock x:Name="RightHoldText" FontWeight="SemiBold"/>
+            </StackPanel>
+        </Border>
+        <Border x:Name="SeekHint" Visibility="Collapsed" IsHitTestVisible="False" HorizontalAlignment="Center"
+                VerticalAlignment="Center" Background="#C6111723" CornerRadius="22" Padding="20,10">
+            <TextBlock x:Name="SeekHintText" FontSize="16" FontWeight="SemiBold"/>
+        </Border>
+
+        <Border x:Name="ControlsBar" VerticalAlignment="Bottom" Padding="14,16,14,6">
+            <StackPanel>
+                <player:PlaybackTimeline x:Name="Timeline" Margin="5,0"/>
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="PlayPauseButton" Style="{StaticResource TransportButton}" Click="PlayPause_Click"
+                                ToolTipService.ToolTip="暂停 (空格)" AutomationProperties.Name="暂停">
+                            <FontIcon x:Name="PlayGlyph" Glyph="&#xE769;" FontSize="21"/>
+                        </Button>
+                        <StackPanel x:Name="QueueTransport" Orientation="Horizontal">
+                            <Button x:Name="PreviousEpisodeButton" Style="{StaticResource TransportButton}" Visibility="Collapsed"
+                                    ToolTipService.ToolTip="上一集 (Page Up)" AutomationProperties.Name="上一集" Click="PreviousEpisode_Click">
+                                <FontIcon Glyph="&#xE892;" FontSize="17"/>
+                            </Button>
+                            <Button x:Name="NextEpisodeButton" Style="{StaticResource TransportButton}" Visibility="Collapsed"
+                                    ToolTipService.ToolTip="下一集 (Page Down)" AutomationProperties.Name="下一集" Click="NextEpisode_Click">
+                                <FontIcon Glyph="&#xE893;" FontSize="17"/>
+                            </Button>
+                        </StackPanel>
+                        <Button x:Name="MuteButton" Style="{StaticResource TransportButton}" Click="MuteButton_Click"
+                                ToolTipService.ToolTip="静音 (M)" AutomationProperties.Name="静音">
+                            <FontIcon x:Name="VolumeGlyph" Glyph="&#xE767;" FontSize="19"/>
+                        </Button>
+                        <Slider x:Name="VolumeSlider" Width="84" MinWidth="0" Minimum="0" Maximum="100" Value="100"
+                                StepFrequency="1" VerticalAlignment="Center" Margin="4,0,6,0" AutomationProperties.Name="音量"
+                                ValueChanged="VolumeSlider_ValueChanged"/>
+                    </StackPanel>
+                    <TextBlock x:Name="TimeText" Grid.Column="1" Text="00:00 / 00:00" VerticalAlignment="Center"
+                               Margin="8,0,4,0" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2">
+                        <Button x:Name="EpisodeInfoButton" Style="{StaticResource TransportButton}" Click="EpisodeInfo_Click"
+                                ToolTipService.ToolTip="本集简介与评论" AutomationProperties.Name="本集简介与评论">
+                            <FontIcon Glyph="&#xE90A;" FontSize="17"/>
+                        </Button>
+                        <Button x:Name="QueueButton" Style="{StaticResource TransportButton}" Visibility="Collapsed"
+                                ToolTipService.ToolTip="选集" AutomationProperties.Name="选集" Click="QueueButton_Click">
+                            <FontIcon Glyph="&#xE8FD;" FontSize="18"/>
+                        </Button>
+                        <Button x:Name="QuickDanmaku" Style="{StaticResource TransportButton}" Click="QuickDanmaku_Click">
+                            <Border CornerRadius="4" BorderThickness="1.5" BorderBrush="White" Padding="3,0">
+                                <Grid>
+                                    <TextBlock Text="弹" FontSize="12" FontWeight="SemiBold"/>
+                                    <Line x:Name="DanmakuStrike" X1="-4" Y1="16" X2="16" Y2="0" Stroke="White" StrokeThickness="2"/>
+                                </Grid>
+                            </Border>
+                        </Button>
+                        <Button x:Name="DanmakuButton" Style="{StaticResource TransportButton}" Click="DanmakuButton_Click"
+                                ToolTipService.ToolTip="弹幕设置与匹配" AutomationProperties.Name="弹幕设置与匹配">
+                            <FontIcon Glyph="&#xE9E9;" FontSize="17"/>
+                        </Button>
+                        <Button x:Name="SpeedButton" Style="{StaticResource TransportButton}" Width="52" FontWeight="SemiBold"
+                                Content="1×" ToolTipService.ToolTip="播放速度" AutomationProperties.Name="播放速度"/>
+                        <Button x:Name="ScreenshotButton" Style="{StaticResource TransportButton}" Click="Screenshot_Click"
+                                ToolTipService.ToolTip="截图 (S)" AutomationProperties.Name="截图">
+                            <FontIcon Glyph="&#xE722;" FontSize="18"/>
+                        </Button>
+                        <Button x:Name="OptionsButton" Style="{StaticResource TransportButton}" Click="Options_Click"
+                                ToolTipService.ToolTip="播放、字幕、按键与信息" AutomationProperties.Name="播放选项">
+                            <FontIcon Glyph="&#xE713;" FontSize="19"/>
+                        </Button>
+                        <Button x:Name="FullscreenButton" Style="{StaticResource TransportButton}" Click="Fullscreen_Click"
+                                ToolTipService.ToolTip="全屏 (F)" AutomationProperties.Name="全屏">
+                            <FontIcon x:Name="FullscreenGlyph" Glyph="&#xE740;" FontSize="18"/>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+        <Border x:Name="StatusHint" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                Margin="20,0,20,92" Background="#CF101620" CornerRadius="10" Padding="12,7" IsHitTestVisible="False">
+            <TextBlock x:Name="StatusText" Foreground="White" FontSize="13" TextTrimming="CharacterEllipsis"/>
+        </Border>
+        <Border x:Name="PlaybackOptions" Visibility="Collapsed" HorizontalAlignment="Right"
+                VerticalAlignment="Bottom" Width="300" Margin="0,42,12,86" Padding="12,8,12,14"
+                Background="#F0121620" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14"
+                TabFocusNavigation="Cycle">
+            <Grid RowDefinitions="Auto,*" RowSpacing="12">
+                <Grid ColumnDefinitions="*,Auto">
+                    <SelectorBar x:Name="OptionsTabs" AutomationProperties.Name="播放选项">
+                        <SelectorBar.Items>
+                            <SelectorBarItem x:Name="PlaybackTab" Text="播放" Padding="5,6" MinWidth="0"/>
+                            <SelectorBarItem x:Name="SubtitleTab" Text="字幕" Padding="5,6" MinWidth="0"/>
+                            <SelectorBarItem x:Name="KeyboardTab" Text="按键" Padding="5,6" MinWidth="0"/>
+                            <SelectorBarItem x:Name="TechnicalTab" Text="信息" Padding="5,6" MinWidth="0"/>
+                        </SelectorBar.Items>
+                    </SelectorBar>
+                    <Button Grid.Column="1" Style="{StaticResource TransportButton}"
+                            AutomationProperties.Name="关闭播放选项" Click="Options_Click">
+                        <FontIcon Glyph="&#xE711;" FontSize="13"/>
+                    </Button>
+                </Grid>
+                <ScrollViewer x:Name="OptionsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                    <Grid Margin="4,0">
+                        <StackPanel x:Name="PlaybackPage" Spacing="10">
+                            <Button x:Name="CompactEpisodeInfo" Content="本集简介与评论" HorizontalAlignment="Stretch"
+                                    Click="EpisodeInfo_Click"/>
+                            <ComboBox x:Name="ChapterCombo" HorizontalAlignment="Stretch" Visibility="Collapsed"
+                                      Header="章节" PlaceholderText="选择章节" SelectionChanged="ChapterCombo_SelectionChanged"/>
+                            <ComboBox x:Name="AudioCombo" HorizontalAlignment="Stretch" Header="音轨"
+                                      PlaceholderText="无音轨" SelectionChanged="AudioCombo_SelectionChanged"/>
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock x:Name="ZoomText" Text="画面缩放  100%" VerticalAlignment="Center"/>
+                                <Button x:Name="ResetZoom" Grid.Column="1" Content="重置" IsEnabled="False"
+                                        AutomationProperties.Name="重置画面缩放" Click="ResetZoom_Click" Padding="10,4"/>
+                            </Grid>
+                            <Slider x:Name="ZoomSlider" AutomationProperties.Name="画面缩放百分比" StepFrequency="5"/>
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock x:Name="BrightnessText" Text="画面亮度  0" VerticalAlignment="Center"/>
+                                <Button x:Name="ResetBrightness" Grid.Column="1" Content="重置" IsEnabled="False"
+                                        AutomationProperties.Name="重置画面亮度" Click="ResetBrightness_Click" Padding="10,4"/>
+                            </Grid>
+                            <Slider x:Name="BrightnessSlider" AutomationProperties.Name="画面亮度" StepFrequency="1"/>
+                            <TextBlock Text="仅调整当前视频，切换视频后恢复默认。" Foreground="#C1CCDB" FontSize="12" TextWrapping="Wrap"/>
+                            <Slider x:Name="CompactVolume" Header="音量" Minimum="0" Maximum="100" Value="100"
+                                    StepFrequency="1" ValueChanged="VolumeSlider_ValueChanged"/>
+                            <StackPanel x:Name="CompactActions" Orientation="Horizontal" Spacing="6">
+                                <Button Content="截图" Click="Screenshot_Click" Padding="8,5"/>
+                                <Button x:Name="CompactSpeed" Content="1×" AutomationProperties.Name="播放速度" Padding="8,5"/>
+                                <Button x:Name="CompactDanmaku" Content="弹幕设置" Click="DanmakuButton_Click" Padding="8,5"/>
+                            </StackPanel>
+                            <Button Content="打开视频" HorizontalAlignment="Stretch" Click="OpenFile_Click"/>
+                        </StackPanel>
+                        <StackPanel x:Name="SubtitlePage" Visibility="Collapsed" Spacing="10">
+                            <ComboBox x:Name="SubtitleCombo" HorizontalAlignment="Stretch" Header="字幕轨道"
+                                      PlaceholderText="无字幕" SelectionChanged="SubtitleCombo_SelectionChanged"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                <Button x:Name="OpenSubtitleButton" Content="打开字幕文件" HorizontalAlignment="Stretch"
+                                        Padding="8,5" Click="OpenSubtitle_Click"/>
+                                <Button x:Name="SiblingPickerButton" Grid.Column="1" Content="从同目录选择" Padding="8,5"
+                                        Visibility="Collapsed" Click="SiblingPickerButton_Click"/>
+                            </Grid>
+                            <StackPanel x:Name="SiblingPickerPanel" Visibility="Collapsed" Spacing="4">
+                                <TextBlock x:Name="SiblingPickerHint" Foreground="#C1CCDB" FontSize="12" TextWrapping="Wrap"/>
+                                <ListView x:Name="SiblingPickerList" MaxHeight="160" SelectionMode="None"
+                                          IsItemClickEnabled="True" ItemClick="SiblingPickerList_ItemClick"
+                                          PreviewKeyDown="SiblingPickerList_KeyDown"
+                                          AutomationProperties.Name="同目录字幕文件">
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate x:DataType="media:SiblingSubtitleCandidate">
+                                            <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis"
+                                                       ToolTipService.ToolTip="{x:Bind Name}" FontSize="13"
+                                                       AutomationProperties.Name="{x:Bind Name}"/>
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                            </StackPanel>
+                            <Border Height="1" Background="#26FFFFFF" Margin="0,4"/>
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <TextBlock Text="字号缩放"/>
+                                    <TextBlock x:Name="SubtitleScaleText" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                </Grid>
+                                <Slider x:Name="SubtitleScale" AutomationProperties.Name="字幕字号缩放" StepFrequency="0.1"/>
+                                <Grid>
+                                    <TextBlock Text="描边"/>
+                                    <TextBlock x:Name="SubtitleBorderText" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                </Grid>
+                                <Slider x:Name="SubtitleBorder" AutomationProperties.Name="字幕描边" StepFrequency="0.1"/>
+                            </StackPanel>
+                            <Grid ColumnDefinitions="*,Auto">
+                                <CheckBox x:Name="SubtitleBold" Content="粗体" MinWidth="0"/>
+                                <Button x:Name="ResetSubtitle" Grid.Column="1" Content="恢复默认" Click="ResetSubtitle_Click"/>
+                            </Grid>
+                            <TextBlock Text="样式仅对本次播放生效，切集后恢复全局设置。" Foreground="#C1CCDB"
+                                       FontSize="12" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <StackPanel x:Name="KeyboardPage" Visibility="Collapsed" Spacing="12">
+                            <ComboBox x:Name="SeekStepCombo" Header="← / → 跳转时长" HorizontalAlignment="Stretch"/>
+                            <ComboBox x:Name="HoldSpeedCombo" Header="长按 → 临时加速" HorizontalAlignment="Stretch"/>
+                            <TextBlock Text="松开后恢复原速。当前倍速更高时保持原速。" TextWrapping="Wrap"
+                                       Foreground="#C1CCDB" FontSize="12"/>
+                            <Border Height="1" Background="#26FFFFFF"/>
+                            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="8">
+                                <TextBlock Text="播放 / 暂停"/>
+                                <TextBlock Grid.Column="1" Text="空格" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="1" Text="调整倍速"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Text="[   ]" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="2" Text="截图"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Text="S" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="3" Text="全屏"/>
+                                <TextBlock Grid.Row="3" Grid.Column="1" Text="F / F11" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="4" Text="显示 / 隐藏弹幕"/>
+                                <TextBlock Grid.Row="4" Grid.Column="1" Text="D" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="5" Text="放大 / 缩小画面"/>
+                                <TextBlock Grid.Row="5" Grid.Column="1" Text="+ / −" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                                <TextBlock Grid.Row="6" Text="重置画面"/>
+                                <TextBlock Grid.Row="6" Grid.Column="1" Text="0" HorizontalAlignment="Right" Foreground="#C1CCDB"/>
+                            </Grid>
+                        </StackPanel>
+                        <StackPanel x:Name="TechnicalPage" Visibility="Collapsed" Spacing="8">
+                            <ToggleSwitch x:Name="PerformanceToggle" Header="播放时显示性能浮层"
+                                          OnContent="显示帧率与丢帧数" OffContent="关闭"/>
+                            <TextBlock Text="视频" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="TechnicalVideo" Foreground="#C1CCDB" FontSize="13" LineHeight="21" TextWrapping="Wrap"/>
+                            <Border Height="1" Background="#26FFFFFF" Margin="0,2"/>
+                            <TextBlock Text="实际播放" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="TechnicalRendering" Foreground="#C1CCDB" FontSize="13" LineHeight="21" TextWrapping="Wrap"/>
+                            <Border Height="1" Background="#26FFFFFF" Margin="0,2"/>
+                            <TextBlock Text="音频" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="TechnicalAudio" Foreground="#C1CCDB" FontSize="13" LineHeight="21" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <Border x:Name="DanmakuPanel" Visibility="Collapsed" HorizontalAlignment="Right"
+                VerticalAlignment="Stretch" Width="360" Margin="0,42,12,86"
+                Background="#E6121620" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="12" Padding="16">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Grid>
+                    <TextBlock Text="弹幕设置" Foreground="White" FontSize="16" FontWeight="SemiBold"
+                               VerticalAlignment="Center"/>
+                    <Button x:Name="DanmakuPanelCloseButton" Content="关闭" Click="DanmakuPanelClose_Click"
+                            HorizontalAlignment="Right" Padding="10,5" Background="#22FFFFFF" Foreground="White"
+                            BorderThickness="0"/>
+                </Grid>
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
+                    <StackPanel Spacing="8">
+                        <ToggleSwitch x:Name="PlayerDanmakuEnabledToggle" Header="显示弹幕"
+                                      Toggled="PlayerDanmakuToggle_Toggled"/>
+                        <Border Background="#14C5D8F5" CornerRadius="10" Padding="12">
+                            <StackPanel Spacing="6">
+                                <TextBlock x:Name="MatchSummary" Foreground="White" TextWrapping="Wrap"
+                                           Text="尚未匹配" FontSize="13" MaxLines="3" TextTrimming="CharacterEllipsis"/>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="PlayerManualMatchButton" Content="手动匹配"
+                                            Click="PlayerManualMatchButton_Click" Padding="12,6"/>
+                                    <Button x:Name="RefreshComments" Content="更新弹幕" Visibility="Collapsed"
+                                            Click="RefreshComments_Click" Padding="12,6"/>
+                                    <Button x:Name="MatchRetry" Content="重试" Visibility="Collapsed"
+                                            Click="MatchRetry_Click" Padding="12,6"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="不透明度" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuOpacityValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuOpacitySlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="字号" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuFontSizeValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuFontSizeSlider" ToolTipService.ToolTip="拖到最左端随画面缩放，其余位置固定字号" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="滚动速度" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuSpeedValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuSpeedSlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="显示区域" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuDisplayAreaValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuDisplayAreaSlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="同屏上限" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuMaxOnScreenValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuMaxOnScreenSlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="描边粗细" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuStrokeValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuStrokeSlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <StackPanel Spacing="2">
+                            <Grid>
+                                <TextBlock Text="时间偏移" Foreground="#DDE6F5" FontSize="12"/>
+                                <TextBlock x:Name="PlayerDanmakuTimeOffsetValueText" HorizontalAlignment="Right"
+                                           Foreground="#B8C2D8" FontSize="12"/>
+                            </Grid>
+                            <Slider x:Name="PlayerDanmakuTimeOffsetSlider" ValueChanged="PlayerDanmakuSlider_ValueChanged"/>
+                        </StackPanel>
+                        <ToggleSwitch x:Name="PlayerDanmakuAutoManualMatchToggle" Header="未匹配自动弹出手动匹配"
+                                      Toggled="PlayerDanmakuToggle_Toggled"/>
+                        <ToggleSwitch x:Name="PlayerDanmakuShowMatchToastToggle" Header="匹配方式提示"
+                                      Toggled="PlayerDanmakuToggle_Toggled"/>
+                        <TextBlock Text="调整立即生效并自动保存；带本部专属设置的番剧写入本节目覆盖"
+                                   Foreground="#8892A6" FontSize="11" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <Border x:Name="EpisodeInfoPanel" Visibility="Collapsed" HorizontalAlignment="Right"
+                VerticalAlignment="Stretch" Width="360" Margin="0,42,12,86"
+                Background="#EF121620" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="12" Padding="16">
+            <Grid RowDefinitions="Auto,*" RowSpacing="10">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="本集简介与评论" Foreground="White" FontSize="16" FontWeight="SemiBold"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    <Button Grid.Column="1" Style="{StaticResource TransportButton}" Click="QueuePanelClose_Click"
+                            AutomationProperties.Name="关闭本集简介与评论">
+                        <FontIcon Glyph="&#xE711;" FontSize="13"/>
+                    </Button>
+                </Grid>
+                <ListView x:Name="EpisodeComments" Grid.Row="1" SelectionMode="None" Background="Transparent"
+                          AutomationProperties.Name="本集简介与评论列表" BorderThickness="0">
+                    <ListView.Header>
+                        <StackPanel Margin="4,0,12,10" Spacing="8">
+                            <TextBlock x:Name="EpisodeHeading" TextWrapping="Wrap" FontWeight="SemiBold"
+                                       Foreground="#9DDCFF" FontSize="14"/>
+                            <TextBlock x:Name="EpisodePlot" TextWrapping="Wrap" Foreground="#E2E9F4"
+                                       FontSize="14" LineHeight="22"/>
+                            <Button x:Name="LoadEpisodeComments" Content="查看 Bangumi 单集评论"
+                                    HorizontalAlignment="Stretch" Click="LoadEpisodeComments_Click"/>
+                            <TextBlock x:Name="EpisodeCommentStatus" TextWrapping="Wrap" Foreground="#B8C2D8" FontSize="12"/>
+                        </StackPanel>
+                    </ListView.Header>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="library:PlaybackCommentRow">
+                            <StackPanel Spacing="3" Padding="0,7,8,7">
+                                <TextBlock Text="{x:Bind Author}" Foreground="#9DDCFF" FontSize="12" TextWrapping="Wrap"/>
+                                <TextBlock Text="{x:Bind Body}" Foreground="White" FontSize="14" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+        </Border>
+        <Border x:Name="QueuePanel" Visibility="Collapsed" HorizontalAlignment="Right"
+                VerticalAlignment="Stretch" Width="360" Margin="0,42,12,86"
+                Background="#E6121620" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="12" Padding="16">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Grid>
+                    <TextBlock Text="选集" Foreground="White" FontSize="16" FontWeight="SemiBold"
+                               VerticalAlignment="Center"/>
+                    <Button x:Name="QueuePanelCloseButton" Content="关闭" Click="QueuePanelClose_Click"
+                            HorizontalAlignment="Right" Padding="10,5" Background="#22FFFFFF" Foreground="White"
+                            BorderThickness="0"/>
+                </Grid>
+                <Grid Grid.Row="1" Margin="0,10,0,8" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="QueueCountText" Text="" Foreground="#B8C2D8" FontSize="12" TextWrapping="Wrap"
+                               VerticalAlignment="Center"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="播完" Foreground="#B8C2D8" FontSize="12" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="QueueEndBehaviorCombo" Width="126"
+                                  SelectionChanged="QueueEndBehaviorCombo_SelectionChanged">
+                            <ComboBoxItem Content="自动下一集" Tag="autoNext"/>
+                            <ComboBoxItem Content="播完暂停" Tag="pause"/>
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
+                <ListView x:Name="QueueList" Grid.Row="2" SelectionMode="None" IsItemClickEnabled="True"
+                          ItemClick="QueueList_ItemClick" PreviewKeyDown="QueueList_KeyDown"
+                          Background="Transparent" BorderThickness="0">
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="media:PlaybackQueueItemView">
+                            <Grid ColumnSpacing="10" Padding="6,7" AutomationProperties.Name="{x:Bind Title}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="30"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{x:Bind IndexLabel}" Foreground="#A7B0C2" FontSize="12"
+                                           VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Spacing="1">
+                                    <TextBlock Text="{x:Bind Title}" Foreground="White" FontSize="13"
+                                               TextTrimming="CharacterEllipsis" MaxLines="1"/>
+                                    <TextBlock Text="{x:Bind Subtitle}" Foreground="#8892A6" FontSize="11"
+                                               TextTrimming="CharacterEllipsis" MaxLines="1"/>
+                                </StackPanel>
+                                <TextBlock Grid.Column="2" Text="{x:Bind CurrentLabel}" Foreground="#8ECAE6"
+                                           FontSize="11" VerticalAlignment="Center"/>
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+                <TextBlock Grid.Row="3" Text="PageUp / PageDown 切换上一集 / 下一集" Foreground="#8892A6"
+                           FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap"/>
+            </Grid>
+        </Border>
+
+        <Grid x:Name="ManualMatchOverlay" Visibility="Collapsed" Background="#82030912" Padding="12">
+            <Border HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                    MaxWidth="560" MaxHeight="560" Background="#FC151B25"
+                    BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14" Padding="18"
+                    TabFocusNavigation="Cycle">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <TextBlock x:Name="ManualMatchTitle" Text="手动匹配弹幕" Foreground="White" FontSize="18"
+                                   FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button Content="关闭" Click="ManualMatchClose_Click" HorizontalAlignment="Right"
+                                Padding="10,5" Background="#22FFFFFF" Foreground="White" BorderThickness="0"/>
+                    </Grid>
+                    <ScrollViewer Grid.Row="1" Margin="0,12,0,10" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="8">
+                            <StackPanel x:Name="ManualMatchSearchPanel" Spacing="8">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ManualMatchKeywordBox" PlaceholderText="番剧名称"
+                                             KeyDown="ManualMatchKeywordBox_KeyDown"/>
+                                    <Button x:Name="ManualMatchSearchButton" Grid.Column="1" Content="搜索"
+                                            Click="ManualMatchSearchButton_Click" Padding="14,6"/>
+                                </Grid>
+                                <StackPanel x:Name="ManualMatchResultsPanel" Spacing="4"/>
+                            </StackPanel>
+                            <StackPanel x:Name="ManualMatchEpisodesPanel" Spacing="6" Visibility="Collapsed">
+                                <TextBlock x:Name="ManualMatchAnimeText" Foreground="#DDE6F5" FontSize="13"
+                                           TextWrapping="Wrap"/>
+                                <StackPanel x:Name="ManualMatchEpisodesListPanel" Spacing="2"/>
+                            </StackPanel>
+                            <TextBlock x:Name="ManualMatchStatusText" Foreground="#B8C2D8" FontSize="12"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                        <Button x:Name="ManualMatchBackButton" Content="返回搜索" Click="ManualMatchBack_Click"
+                                Visibility="Collapsed" Padding="12,6" Background="#22FFFFFF" Foreground="White"
+                                BorderThickness="0"/>
+                        <Button x:Name="ManualMatchConfirmButton" Content="确认匹配" Click="ManualMatchConfirm_Click"
+                                Visibility="Collapsed" Padding="12,6"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+    </player:PlaybackCursorHost>
+</Window>

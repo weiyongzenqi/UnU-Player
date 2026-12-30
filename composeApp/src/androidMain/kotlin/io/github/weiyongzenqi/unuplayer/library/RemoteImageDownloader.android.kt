@@ -1,9 +1,23 @@
 package io.github.weiyongzenqi.unuplayer.library
 
 import android.content.Context
+import io.github.weiyongzenqi.unuplayer.domain.SettingsState
 import io.github.weiyongzenqi.unuplayer.platform.AndroidAppLogger
 import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 import java.io.File
+
+fun ScrapeFactory.createAndroidScraper(
+    context: Context,
+    settings: SettingsState,
+    repository: ScrapedLibraryRepository,
+): AnimeScraper = createScraper(
+    settings,
+    repository,
+    AndroidRemoteImageDownloader(
+        context.applicationContext,
+        cacheMaxSizeBytes = settings.posterWallImageCacheSizeMb.coerceIn(50, 2000).toLong() * 1024L * 1024L,
+    ),
+)
 
 /**
  * Android 远程图片下载: 经 [PosterCache] 下载到稳定子目录 + 原子发布 + LRU 淘汰。

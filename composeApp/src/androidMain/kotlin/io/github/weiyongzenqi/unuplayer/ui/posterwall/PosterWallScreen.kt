@@ -137,12 +137,12 @@ import io.github.weiyongzenqi.unuplayer.domain.RECOGNIZE_ANIME_DISABLED_MESSAGE
 import io.github.weiyongzenqi.unuplayer.domain.bangumiEndpoints
 import io.github.weiyongzenqi.unuplayer.domain.WebDavConnection
 import io.github.weiyongzenqi.unuplayer.domain.SmbConnection
-import io.github.weiyongzenqi.unuplayer.domain.ScrapeTriggerMode
 import io.github.weiyongzenqi.unuplayer.library.AndroidEpisodeThumbGenerator
-import io.github.weiyongzenqi.unuplayer.library.AndroidRemoteImageDownloader
+import io.github.weiyongzenqi.unuplayer.library.createAndroidScraper
 import io.github.weiyongzenqi.unuplayer.library.EpisodeThumbPosition
 import io.github.weiyongzenqi.unuplayer.library.EpisodeThumbPositionMode
 import io.github.weiyongzenqi.unuplayer.library.LibraryConfig
+import io.github.weiyongzenqi.unuplayer.library.allowsAutomaticScrape
 import io.github.weiyongzenqi.unuplayer.library.RemotePreviewableImageBox
 import io.github.weiyongzenqi.unuplayer.library.MAX_POSTER_IMAGE_BYTES
 import io.github.weiyongzenqi.unuplayer.library.ListShowsByLibrary
@@ -175,6 +175,7 @@ import io.github.weiyongzenqi.unuplayer.playback.sync.PlaybackSyncTrigger
 import io.github.weiyongzenqi.unuplayer.webdav.WebDavConnectionRepository
 import io.github.weiyongzenqi.unuplayer.smb.SmbConnectionRepository
 import io.github.weiyongzenqi.unuplayer.schedule.QUARTER_START_MONTHS
+import io.github.weiyongzenqi.unuplayer.schedule.ScheduleDetailSelection
 import io.github.weiyongzenqi.unuplayer.schedule.ScheduleRepository
 import io.github.weiyongzenqi.unuplayer.schedule.ScheduleSeasonSnapshot
 import io.github.weiyongzenqi.unuplayer.schedule.ScheduleEntry
@@ -401,20 +402,10 @@ actual fun AnimeScreen(
         settings.bangumiDataSource, settings.posterWallImageCacheSizeMb, settings.scrapeUniqueAutoApply,
         scrapedRepo,
     ) {
-        ScrapeFactory.createScraper(
-            settings,
-            scrapedRepo,
-            AndroidRemoteImageDownloader(
-                context.applicationContext,
-                cacheMaxSizeBytes = settings.posterWallImageCacheSizeMb.coerceIn(50, 2000).toLong() * 1024L * 1024L,
-            ),
-        )
+        ScrapeFactory.createAndroidScraper(context, settings, scrapedRepo)
     }
     var listRefreshToken by remember { mutableLongStateOf(0L) }
     val batchState by batchScrapeCoordinator.state.collectAsStateWithLifecycle()
-    val triggerMode = remember(settings.scrapeTriggerMode) {
-        runCatching { ScrapeTriggerMode.valueOf(settings.scrapeTriggerMode) }.getOrDefault(ScrapeTriggerMode.LAZY)
-    }
 
     // 批量任务由进程级协调器持有，页面只负责发起和订阅状态。
     fun batchScrape(lib: LibraryConfig) {
@@ -431,30 +422,6 @@ actual fun AnimeScreen(
         )
     }
 
-    // 扫描完成后自动补(触发模式 SCAN_ALL / SCAN_ANCHOR_ONLY): 检测 isScanning 从 true -> false 的边缘,
-    // 对**刚结束扫描的库**(scanState.libraryId)缺元数据番剧批量在线刮削(命中即应用, 模糊留待手动)。
-    // 用 scanState.libraryId 而非当前选中库, 避免"扫描 A 库中切到 B 库"时给没扫过的 B 库误触发。
-    var wasScanning by remember { mutableStateOf(scanState.isScanning) }
-    LaunchedEffect(settings.recognizeAnime) {
-        // 关闭番剧识别立即停止正在进行的在线批量刮削。
-        if (!settings.recognizeAnime) batchScrapeCoordinator.stop()
-    }
-    LaunchedEffect(scanState.isScanning, triggerMode, selectedLibraryId, onlineScraper, libraries, settings.recognizeAnime) {
-        val finished = wasScanning && !scanState.isScanning
-        wasScanning = scanState.isScanning
-        if (!settings.recognizeAnime) return@LaunchedEffect
-        if (!finished || batchState.isRunning) return@LaunchedEffect
-        if (triggerMode == ScrapeTriggerMode.LAZY) return@LaunchedEffect
-        val finishedLibId = scanState.libraryId ?: return@LaunchedEffect
-        val lib = libraries.firstOrNull { it.id == finishedLibId } ?: return@LaunchedEffect
-        batchScrapeCoordinator.start(
-            library = lib,
-            scraper = onlineScraper,
-            anchorOnly = triggerMode == ScrapeTriggerMode.SCAN_ANCHOR_ONLY,
-            concurrency = settings.scrapeConcurrency,
-            reason = BatchScrapeReason.AFTER_SCAN,
-        )
-    }
     LaunchedEffect(batchState.runId, batchState.isRunning, batchState.status) {
         if (!batchState.isRunning && batchState.runId > 0L) {
             listRefreshToken++
@@ -609,13 +576,11 @@ actual fun AnimeScreen(
     // 任一成功 bump listRefreshToken 让列表重查(card_poster_path 会带上新下载的本地季照)。
     // 收敛性: 刷新产生新列表实例重启本 effect, 但失败/成功者已被守卫标记、成功者已有 card_poster_path,
     // 第二轮过滤后为空即止——不存在无限循环。
-    LaunchedEffect(shows, loadedShowsLibraryId, selectedLibrary?.id, onlineScraper, settings.recognizeAnime) {
-        // 番剧识别关闭=纯播放器模式: 不下载在线封面。
-        if (!settings.recognizeAnime) return@LaunchedEffect
-        val currentLibraryId = selectedLibrary?.id ?: return@LaunchedEffect
-        if (loadedShowsLibraryId != currentLibraryId) return@LaunchedEffect
+    LaunchedEffect(shows, loadedShowsLibraryId, selectedLibrary, onlineScraper, settings.recognizeAnime) {
+        val owner = selectedLibrary ?: return@LaunchedEffect
+        if (!owner.allowsAutomaticScrape(loadedShowsLibraryId, settings.recognizeAnime)) return@LaunchedEffect
         val pending = shows.filter {
-            it.card_poster_path == null && !it.card_remote_poster_url.isNullOrBlank() &&
+            it.library_id == owner.id && it.card_poster_path == null && !it.card_remote_poster_url.isNullOrBlank() &&
                 it.card_remote_poster_season != null
         }
         if (pending.isEmpty()) return@LaunchedEffect
@@ -763,7 +728,7 @@ actual fun AnimeScreen(
                         onAddLibrary = { showAddDialog = true },
                         onBatchScrape = { selectedLibrary?.let { batchScrape(it) } },
                         batchScrapeState = batchState,
-                        onStopBatchScrape = { batchScrapeCoordinator.stop() },
+                        onStopBatchScrape = { scanCoordinator.followUps.stopBatch(batchScrapeCoordinator) },
                         onEditLibrary = { showEditDialog = true },
                         onDeleteLibrary = { showDeleteConfirm = true },
                         onOpenShow = { showId, libraryId ->
@@ -1053,12 +1018,10 @@ private fun ScheduleContent(
     var handledSeasonRetryToken by remember { mutableLongStateOf(0L) }
     val seasonNow = remember { currentScheduleLocalDateTime() }
     val currentQuarter = seasonNow.year to quarterStartMonth(seasonNow.month)
-    var scheduleReloadToken by remember { mutableLongStateOf(0L) }
     var aniRssReloadToken by remember { mutableLongStateOf(0L) }
     var forceRefreshToken by remember { mutableLongStateOf(0L) }
     var handledForceRefreshToken by remember { mutableLongStateOf(0L) }
-    var onlineEntry by remember { mutableStateOf<ScheduleEntry?>(null) }
-    var lastOnlineEntry by remember { mutableStateOf<ScheduleEntry?>(null) }
+    var detailSelection by remember { mutableStateOf<ScheduleDetailSelection?>(null) }
     var detailVisible by remember { mutableStateOf(false) }
     val detailBackState = remember { PredictiveDetailBackState() }
     var actionError by remember { mutableStateOf<String?>(null) }
@@ -1121,7 +1084,7 @@ private fun ScheduleContent(
         // 季度条目也作为已标记页的富信息来源; 同 id 时周表条目优先(含 animeId/精确放送时刻)
         val snapshotBySubject = (currentSeasonEntries + currentScheduleEntries).associateBy { it.subjectId }
         markedEntries = persistedWatches.map { watch ->
-            snapshotBySubject[watch.subjectId]?.copy(watched = true, status = watch.status)
+            snapshotBySubject[watch.subjectId]?.takeUnless { it.isWeeklyPreview }?.copy(watched = true, status = watch.status)
                 ?: ScheduleEntry(
                     subjectId = watch.subjectId,
                     title = watch.title,
@@ -1142,15 +1105,10 @@ private fun ScheduleContent(
         }.sortedWith(compareBy<ScheduleEntry> { it.status.ordinal }.thenBy { it.title })
     }
 
-    LaunchedEffect(onlineEntry) {
-        if (onlineEntry != null) lastOnlineEntry = onlineEntry
-    }
-
-    fun openOnlineDetail(entry: ScheduleEntry) {
+    fun openOnlineDetail(entry: ScheduleEntry, fromWeek: Boolean = false) {
         detailBackState.prepareForOpen()
-        lastOnlineEntry = entry
+        detailSelection = ScheduleDetailSelection(entry, fromWeek)
         detailVisible = true
-        onlineEntry = entry
     }
 
     /**
@@ -1171,7 +1129,6 @@ private fun ScheduleContent(
     fun dismissOnlineDetail(animated: Boolean) {
         if (animated) detailBackState.prepareForAnimatedDismiss() else detailBackState.commit()
         detailVisible = false
-        onlineEntry = null
         if (returnToSearchAfterDetail) {
             returnToSearchAfterDetail = false
             scope.launch {
@@ -1220,7 +1177,6 @@ private fun ScheduleContent(
             runSuspendCatching { repository.setStatus(entry, status) }
                 .onSuccess {
                     actionError = null
-                    scheduleReloadToken++
                     watchesReloadToken++
                     playbackSyncTrigger?.scheduleDebouncedPush(settings)
                 }
@@ -1244,7 +1200,7 @@ private fun ScheduleContent(
         }
     }
 
-    PredictiveBackHandler(enabled = onlineEntry != null) { events ->
+    PredictiveBackHandler(enabled = detailVisible) { events ->
         var committed = false
         try {
             events.collect { detailBackState.update(it.progress) }
@@ -1300,12 +1256,17 @@ private fun ScheduleContent(
         aniSubscriptionsLoading = false
     }
 
-    LaunchedEffect(repository, scheduleReloadToken, forceRefreshToken) {
+    // 标记变化由 observeScheduleWatches 合并，不打断进行中的周表补全。
+    LaunchedEffect(repository, forceRefreshToken) {
         val forceRefresh = forceRefreshToken != handledForceRefreshToken
         if (forceRefresh) handledForceRefreshToken = forceRefreshToken
         loading = true
         error = null
-        runSuspendCatching { repository.load(forceRefresh = forceRefresh) }
+        runSuspendCatching {
+            repository.load(forceRefresh = forceRefresh) { preview ->
+                if (snapshot == null) snapshot = preview
+            }
+        }
             .onSuccess { snapshot = it }
             .onFailure { error = "时间表加载失败，请检查网关配置" }
         loading = false
@@ -1337,13 +1298,27 @@ private fun ScheduleContent(
         seasonLoading = false
     }
 
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compactHeader = maxWidth >= 520.dp && LocalDensity.current.fontScale <= 1.2f
+        val posterCells = if (compactHeader) GridCells.Adaptive(98.dp) else GridCells.Fixed(3)
+        val selectSection: (ScheduleSection) -> Unit = { section ->
+            val targetPage = when (section) {
+                ScheduleSection.WEEK -> lastWeekdayPage
+                ScheduleSection.MARKED -> MARKED_SCHEDULE_PAGE
+                ScheduleSection.ANI_RSS -> ANI_RSS_SCHEDULE_PAGE
+            }
+            scope.launch { schedulePagerState.animateScrollToPage(targetPage) }
+        }
         Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            if (compactHeader) {
+                Box(Modifier.weight(1f)) {
+                    ScheduleSectionTabs(scheduleSection, aniRssRepository != null, selectSection, compact = true)
+                }
+            } else Text(
                 when (scheduleSection) {
                     ScheduleSection.WEEK -> selectedSeason?.let(::scheduleSeasonTitle) ?: "本周时间表"
                     ScheduleSection.MARKED -> "已标记番剧"
@@ -1417,7 +1392,7 @@ private fun ScheduleContent(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        if (scheduleSection == ScheduleSection.WEEK) {
+        if (!compactHeader && scheduleSection == ScheduleSection.WEEK) {
             ScheduleSeasonBar(
                 selectedSeason = selectedSeason,
                 currentQuarter = currentQuarter,
@@ -1435,18 +1410,7 @@ private fun ScheduleContent(
                 onDismiss = { seasonPickerVisible = false },
             )
         }
-        ScheduleSectionTabs(
-            selected = scheduleSection,
-            enabledAniRss = aniRssRepository != null,
-            onSelect = { section ->
-                val targetPage = when (section) {
-                    ScheduleSection.WEEK -> lastWeekdayPage
-                    ScheduleSection.MARKED -> MARKED_SCHEDULE_PAGE
-                    ScheduleSection.ANI_RSS -> ANI_RSS_SCHEDULE_PAGE
-                }
-                scope.launch { schedulePagerState.animateScrollToPage(targetPage) }
-            },
-        )
+        if (!compactHeader) ScheduleSectionTabs(scheduleSection, aniRssRepository != null, selectSection)
         HorizontalPager(
             state = schedulePagerState,
             modifier = Modifier.fillMaxSize().weight(1f),
@@ -1485,7 +1449,7 @@ private fun ScheduleContent(
                     } else {
                         LazyVerticalGrid(
                             modifier = Modifier.fillMaxSize(),
-                            columns = GridCells.Fixed(3),
+                            columns = posterCells,
                             contentPadding = PaddingValues(8.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
                             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Top),
@@ -1507,6 +1471,11 @@ private fun ScheduleContent(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        if (compactHeader) {
+                            CompactSeasonMenu(selectedSeason, currentQuarter, { selectSeason(it) }) {
+                                seasonPickerVisible = true
+                            }
+                        }
                         WEEKDAY_LABELS.forEachIndexed { index, label ->
                             val selected = selectedWeekday == index + 1
                             Surface(
@@ -1529,6 +1498,14 @@ private fun ScheduleContent(
                                 }
                             }
                         }
+                    }
+                    if (selectedSeason == null && snapshot?.entries?.firstOrNull()?.isWeeklyPreview == true) {
+                        Text(
+                            "当前为周表预览，数据补全后可修改标记",
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     snapshot?.partialWarnings?.takeIf { it.isNotEmpty() && selectedSeason == null }?.let { warnings ->
                         Text(
@@ -1612,11 +1589,11 @@ private fun ScheduleContent(
                             }
                         }
 
-                        loading && snapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        selectedSeason == null && loading && snapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
 
-                        error != null && snapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        selectedSeason == null && error != null && snapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(error!!)
                                 TextButton(onClick = { forceRefreshToken++ }) { Text("重试") }
@@ -1649,7 +1626,7 @@ private fun ScheduleContent(
                                 } else {
                                     LazyVerticalGrid(
                                         modifier = Modifier.fillMaxSize(),
-                                        columns = GridCells.Fixed(3),
+                                        columns = posterCells,
                                         contentPadding = PaddingValues(8.dp),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
                                         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Top),
@@ -1658,7 +1635,7 @@ private fun ScheduleContent(
                                             ScheduleCard(
                                                 entry = entry,
                                                 posterUrl = bangumiEndpoints.resolveImageUrl(entry.posterUrl, settings.dandanplayUseProxy),
-                                                onOpen = { openOnlineDetail(entry) },
+                                                onOpen = { openOnlineDetail(entry, fromWeek = gridKey.selectedSeason == null) },
                                                 onStatusSelected = { saveStatus(entry, it) },
                                             )
                                         }
@@ -1677,7 +1654,7 @@ private fun ScheduleContent(
             enter = slideInHorizontally { it } + fadeIn(),
             exit = if (detailBackState.skipAnimatedExit) ExitTransition.None else slideOutHorizontally { it } + fadeOut(),
         ) {
-            lastOnlineEntry?.let { selectedEntry ->
+            detailSelection?.resolve(currentScheduleEntries)?.let { selectedEntry ->
                 Surface(
                     modifier = Modifier.fillMaxSize().predictiveDetailTransform(detailBackState),
                     color = MaterialTheme.colorScheme.background,
@@ -1694,20 +1671,7 @@ private fun ScheduleContent(
                             dismissOnlineDetail(animated = true)
                         },
                         onSubscribed = { aniRssReloadToken++ },
-                        onStatusChanged = { status ->
-                            scope.launch {
-                                runSuspendCatching { repository.setStatus(selectedEntry, status) }
-                                    .onSuccess {
-                                        actionError = null
-                                        scheduleReloadToken++
-                                        watchesReloadToken++
-                                        playbackSyncTrigger?.scheduleDebouncedPush(settings)
-                                    }
-                                    .onFailure { error ->
-                                        actionError = "保存时间表状态失败：${error.message ?: "请稍后重试"}"
-                                    }
-                            }
-                        },
+                        onStatusChanged = { status -> saveStatus(selectedEntry, status) },
                     )
                 }
             }
@@ -1805,6 +1769,38 @@ private fun previousQuarter(season: Pair<Int, Int>): Pair<Int, Int> {
  * 季度视角切换条: "本周" + 最近 3 个季度 + "更早…"入口。
  * 视觉沿用星期标签的 pill 形态(选中=主题容器色), 不引入新控件语言。
  */
+@Composable
+private fun CompactSeasonMenu(
+    selected: Pair<Int, Int>?,
+    current: Pair<Int, Int>,
+    onSelect: (Pair<Int, Int>?) -> Unit,
+    onEarlier: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val seasons = remember(current) { generateSequence(current, ::previousQuarter).take(3).toList() }
+    Box {
+        Surface(
+            modifier = Modifier.height(34.dp).clickable { expanded = true },
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(8.dp),
+        ) {
+            Box(Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                Text((selected?.let(::scheduleSeasonChipLabel) ?: "本周") + " ▾", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("本周") }, onClick = { expanded = false; onSelect(null) })
+            seasons.forEach { season ->
+                DropdownMenuItem(
+                    text = { Text(scheduleSeasonChipLabel(season)) },
+                    onClick = { expanded = false; onSelect(season) },
+                )
+            }
+            DropdownMenuItem(text = { Text("更早…") }, onClick = { expanded = false; onEarlier() })
+        }
+    }
+}
+
 @Composable
 private fun ScheduleSeasonBar(
     selectedSeason: Pair<Int, Int>?,
@@ -1929,15 +1925,16 @@ private fun ScheduleSectionTabs(
     selected: ScheduleSection,
     enabledAniRss: Boolean,
     onSelect: (ScheduleSection) -> Unit,
+    compact: Boolean = false,
 ) {
     PrimaryTabRow(selectedTabIndex = selected.ordinal) {
-        Tab(selected = selected == ScheduleSection.WEEK, onClick = { onSelect(ScheduleSection.WEEK) }, text = { Text("本周时间表") })
-        Tab(selected = selected == ScheduleSection.MARKED, onClick = { onSelect(ScheduleSection.MARKED) }, text = { Text("已标记番剧") })
+        Tab(selected = selected == ScheduleSection.WEEK, onClick = { onSelect(ScheduleSection.WEEK) }, text = { Text(if (compact) "时间表" else "本周时间表") })
+        Tab(selected = selected == ScheduleSection.MARKED, onClick = { onSelect(ScheduleSection.MARKED) }, text = { Text(if (compact) "已标记" else "已标记番剧") })
         Tab(
             selected = selected == ScheduleSection.ANI_RSS,
             enabled = enabledAniRss,
             onClick = { onSelect(ScheduleSection.ANI_RSS) },
-            text = { Text("Ani-RSS 订阅") },
+            text = { Text(if (compact) "Ani-RSS" else "Ani-RSS 订阅") },
         )
     }
 }
@@ -2020,7 +2017,7 @@ private fun ScheduleCard(
                     var statusMenuExpanded by remember { mutableStateOf(false) }
                     Box(modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)) {
                         Surface(
-                            modifier = Modifier.clickable { statusMenuExpanded = true },
+                            modifier = Modifier.clickable(enabled = !entry.isWeeklyPreview) { statusMenuExpanded = true },
                             shape = RoundedCornerShape(8.dp),
                             color = when (entry.status) {
                                 ScheduleStatus.NONE -> Color.Transparent
@@ -2144,7 +2141,7 @@ private fun ScheduleOnlineDetailPage(
     var topicTarget by remember { mutableStateOf<BangumiTopic?>(null) }
     var showSubscription by remember { mutableStateOf(false) }
     var statusMenuExpanded by remember { mutableStateOf(false) }
-    var currentStatus by remember(entry.subjectId) { mutableStateOf(entry.status) }
+    var currentStatus by remember(entry.subjectId, entry.status, entry.isWeeklyPreview) { mutableStateOf(entry.status) }
     var localEpisodesByNumber by remember(entry.subjectId, entry.libraryMatch) {
         mutableStateOf<Map<Long, ScheduleLocalEpisodeState>>(emptyMap())
     }
@@ -2427,8 +2424,14 @@ private fun ScheduleOnlineDetailPage(
                 },
                 actions = {
                     Box {
-                        TextButton(onClick = { statusMenuExpanded = true }) {
-                            Text(if (currentStatus == ScheduleStatus.NONE) "标记" else currentStatus.label)
+                        TextButton(enabled = !entry.isWeeklyPreview, onClick = { statusMenuExpanded = true }) {
+                            Text(
+                                when {
+                                    entry.isWeeklyPreview -> "预览中，暂不可标记"
+                                    currentStatus == ScheduleStatus.NONE -> "标记"
+                                    else -> currentStatus.label
+                                },
+                            )
                         }
                         DropdownMenu(expanded = statusMenuExpanded, onDismissRequest = { statusMenuExpanded = false }) {
                             ScheduleStatus.entries.forEach { status ->

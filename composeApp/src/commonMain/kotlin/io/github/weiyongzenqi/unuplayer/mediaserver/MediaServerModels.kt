@@ -255,6 +255,9 @@ data class MediaServerPlaybackPlan(
 class MediaServerPreparedPlayback internal constructor(
     val plan: MediaServerPlaybackPlan,
     internal val reporter: MediaServerSessionReporter,
+    internal val resourcePolicy: MediaServerResourcePolicy,
+    /** 仅供当前 mpv 实例使用，禁止用于下载字幕、匹配弹幕或写播放记录。 */
+    val stream: MediaServerPlaybackStream,
 ) {
     override fun toString(): String = "MediaServerPreparedPlayback(plan=$plan, reporter=<redacted>)"
 }
@@ -266,10 +269,11 @@ enum class MediaServerImageType(val wireName: String) {
     LOGO("Logo"),
 }
 
-data class MediaServerImageRequest(
+class MediaServerImageRequest internal constructor(
     val url: String,
     val headers: Map<String, String>,
     val cacheKey: String,
+    internal val resourcePolicy: MediaServerResourcePolicy,
 ) {
     override fun toString(): String =
         "MediaServerImageRequest(url=<redacted>, headers=<redacted>, cacheKey=$cacheKey)"

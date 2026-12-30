@@ -117,7 +117,7 @@ internal fun mediaServerUrlsHaveSameOrigin(first: Url, second: Url): Boolean =
         first.host.equals(second.host, ignoreCase = true) &&
         first.port == second.port
 
-private fun Url.isWithinBasePath(base: Url): Boolean {
+internal fun Url.isWithinBasePath(base: Url): Boolean {
     val basePath = base.encodedPath.trimEnd('/')
     if (basePath.isEmpty()) return true
     return encodedPath == basePath || encodedPath.startsWith("$basePath/")

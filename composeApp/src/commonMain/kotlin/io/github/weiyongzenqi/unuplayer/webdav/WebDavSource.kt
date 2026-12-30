@@ -84,11 +84,10 @@ class WebDavSource(
         )
 
     /** 仅在即将交给 mpv 时解析重定向；稳定 URL 仍由 [resolvePlayMedia] 负责。 */
-    internal suspend fun resolvePreparedPlayMedia(entry: MediaEntry): PlayableMedia {
-        val stable = resolvePlayMedia(entry)
-        val request = client.resolvePlaybackRequest(entry.path)
-        return stable.copy(url = request.url, headers = request.headers)
-    }
+    internal suspend fun resolvePreparedPlayMedia(entry: MediaEntry): WebDavPlaybackRequest =
+        client.resolvePlaybackRequest(entry.path)
+
+    internal suspend fun fetchRangeForHash(path: String): Pair<Long, String>? = client.fetchRangeForHash(path)
 
     override suspend fun testConnection(): Boolean = client.ping()
 
@@ -112,8 +111,9 @@ class WebDavSource(
 }
 
 /** 平台 mpv 入口使用；其它消费者继续只接触稳定 URL。 */
-internal suspend fun MediaSource.resolvePlayMediaForMpv(entry: MediaEntry): PlayableMedia =
-    if (this is WebDavSource) resolvePreparedPlayMedia(entry) else resolvePlayMedia(entry)
+internal suspend fun MediaSource.resolvePlayMediaForMpv(entry: MediaEntry): WebDavPlaybackRequest =
+    if (this is WebDavSource) resolvePreparedPlayMedia(entry)
+    else resolvePlayMedia(entry).let { WebDavPlaybackRequest(it.url, it.headers) }
 
 /**
  * WebDAV 连接凭据指纹: 对 username + NUL + password 的拼接取 SHA-256(Base64)。

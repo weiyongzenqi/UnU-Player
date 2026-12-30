@@ -111,9 +111,19 @@ data class ScheduleEntry(
     val status: ScheduleStatus = if (watched) ScheduleStatus.WANT else ScheduleStatus.NONE,
     /** 发行平台(历史季度条目填充: TV/WEB/OVA/剧场/其他), 供剧场版过滤与类型徽章; 周表条目为 null。 */
     val platform: String? = null,
+    /** 仅有周表日历，放送日和关联 ID 尚未补齐，不可作为观看标记的写入来源。 */
+    val isWeeklyPreview: Boolean = false,
 ) {
     /** Bangumi 动画大类里的剧场版电影(platform="剧场"), 时间表可按设置隐藏。 */
     val isTheatrical: Boolean get() = platform == SCHEDULE_THEATRICAL_PLATFORM
+}
+
+/** 周表详情跟随对应条目补全，搜索、已标记和历史季度保留各自的解析结果。 */
+internal data class ScheduleDetailSelection(val entry: ScheduleEntry, val fromWeek: Boolean) {
+    fun resolve(week: List<ScheduleEntry>): ScheduleEntry {
+        if (!fromWeek) return entry
+        return week.firstOrNull { it.subjectId == entry.subjectId && !it.isWeeklyPreview } ?: entry
+    }
 }
 
 /** Bangumi 平台枚举中的剧场版标识(中文原值)。 */

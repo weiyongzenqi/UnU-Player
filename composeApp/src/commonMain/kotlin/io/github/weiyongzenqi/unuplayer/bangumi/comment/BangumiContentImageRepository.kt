@@ -1,16 +1,13 @@
 package io.github.weiyongzenqi.unuplayer.bangumi.comment
 
-import io.github.weiyongzenqi.unuplayer.bangumi.BangumiImageUrlPolicy
-import io.github.weiyongzenqi.unuplayer.bangumi.bangumiContentImageUrlPolicy
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
 import io.ktor.client.HttpClient
-import io.ktor.client.request.header
-import io.ktor.client.request.prepareGet
+import io.github.weiyongzenqi.unuplayer.bangumi.ImageKind
+import io.github.weiyongzenqi.unuplayer.bangumi.withImageRedirects
+import io.github.weiyongzenqi.unuplayer.core.network.isCompleteFileResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
-import io.ktor.http.Url
-import io.ktor.http.isSuccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -74,105 +71,31 @@ internal class BangumiContentImageRepository(
     }
 
     private suspend fun fetchFollowingRedirects(url: String, allowedHosts: Set<String>): ByteArray {
-        var currentUrl = url
-        val initialPolicy = bangumiContentImageUrlPolicy(currentUrl, allowedHosts)
-        if (initialPolicy == BangumiImageUrlPolicy.REJECT) {
-            throw BangumiContentImageException("内容图片地址不允许加载")
-        }
-        val requireTrustedRedirects = initialPolicy == BangumiImageUrlPolicy.AUTO_LOAD
-        val visited = mutableSetOf<String>()
-
-        repeat(MAX_CONTENT_IMAGE_REDIRECTS + 1) { hop ->
-            if (!visited.add(currentUrl)) {
-                throw BangumiContentImageException("内容图片重定向形成循环")
+        return httpClient.withImageRedirects(url, ImageKind.CONTENT, MAX_CONTENT_IMAGE_REDIRECTS, allowedHosts) { response ->
+            if (!response.isCompleteFileResponse) {
+                response.bodyAsChannel().cancel(null)
+                throw BangumiContentImageException("内容图片请求失败：HTTP ${response.status.value}")
             }
-            var loadedBytes: ByteArray? = null
-            httpClient.prepareGet(currentUrl) {
-                header(HttpHeaders.Accept, "image/*")
-                io.github.weiyongzenqi.unuplayer.bangumi.bangumiImageRequestHeaders(currentUrl)
-                    .forEach { (name, value) -> header(name, value) }
-            }.execute { response ->
-                if (response.status.value in 300..399) {
-                    val location = response.headers[HttpHeaders.Location]
-                    response.bodyAsChannel().cancel(null)
-                    val target = resolveBangumiRedirect(currentUrl, location)
-                        ?: throw BangumiContentImageException("内容图片重定向地址无效")
-                    val targetPolicy = bangumiContentImageUrlPolicy(target, allowedHosts)
-                    if (
-                        targetPolicy == BangumiImageUrlPolicy.REJECT ||
-                        (requireTrustedRedirects && targetPolicy != BangumiImageUrlPolicy.AUTO_LOAD)
-                    ) {
-                        throw BangumiContentImageException("内容图片重定向目标不允许加载")
-                    }
-                    if (hop == MAX_CONTENT_IMAGE_REDIRECTS) {
-                        throw BangumiContentImageException("内容图片重定向次数超过上限")
-                    }
-                    currentUrl = target
-                    return@execute
-                }
-                if (!response.status.isSuccess()) {
-                    response.bodyAsChannel().cancel(null)
-                    throw BangumiContentImageException("内容图片请求失败：HTTP ${response.status.value}")
-                }
-                val contentType = response.headers[HttpHeaders.ContentType].orEmpty().substringBefore(';').lowercase()
-                if (!contentType.startsWith("image/")) {
-                    response.bodyAsChannel().cancel(null)
-                    throw BangumiContentImageException("内容图片响应不是图片")
-                }
-                val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-                if (declaredLength != null && declaredLength > MAX_CONTENT_IMAGE_BYTES) {
-                    response.bodyAsChannel().cancel(null)
-                    throw BangumiContentImageException("内容图片响应超过大小上限")
-                }
-                try {
-                    loadedBytes = readLimitedImageBytes(response.bodyAsChannel(), MAX_CONTENT_IMAGE_BYTES)
-                } catch (_: ImageBytesLimitExceededException) {
-                    throw BangumiContentImageException("内容图片响应超过大小上限")
-                }
+            val contentType = response.headers[HttpHeaders.ContentType].orEmpty().substringBefore(';').lowercase()
+            if (!contentType.startsWith("image/")) {
+                response.bodyAsChannel().cancel(null)
+                throw BangumiContentImageException("内容图片响应不是图片")
             }
-            loadedBytes?.let { return it }
+            val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+            if (declaredLength != null && declaredLength > MAX_CONTENT_IMAGE_BYTES) {
+                response.bodyAsChannel().cancel(null)
+                throw BangumiContentImageException("内容图片响应超过大小上限")
+            }
+            try {
+                readLimitedImageBytes(response.bodyAsChannel(), MAX_CONTENT_IMAGE_BYTES)
+            } catch (_: ImageBytesLimitExceededException) {
+                throw BangumiContentImageException("内容图片响应超过大小上限")
+            }
         }
-        throw BangumiContentImageException("内容图片重定向次数超过上限")
     }
 }
 
 private data class ContentImageKey(val url: String, val allowedHosts: List<String>)
-
-private fun resolveBangumiRedirect(baseUrl: String, location: String?): String? {
-    val target = location?.trim().orEmpty()
-    if (target.isEmpty()) return null
-    val base = runCatching { Url(baseUrl) }.getOrNull() ?: return null
-    val origin = "${base.protocol.name}://${base.host}${base.port.takeIf { it != 0 }?.let { ":$it" }.orEmpty()}"
-    val resolved = when {
-        target.startsWith("http://", true) || target.startsWith("https://", true) -> target
-        target.startsWith("//") -> "${base.protocol.name}:$target"
-        target.startsWith('/') -> origin + normalizeBangumiPath(target)
-        target.startsWith('?') -> origin + base.encodedPath + target
-        else -> {
-            val directory = base.encodedPath.substringBeforeLast('/', missingDelimiterValue = "") + "/"
-            origin + normalizeBangumiPath(directory + target)
-        }
-    }
-    val parsed = runCatching { Url(resolved) }.getOrNull() ?: return null
-    if (parsed.protocol.name !in setOf("http", "https")) return null
-    if (base.protocol.name == "https" && parsed.protocol.name != "https") return null
-    return resolved.substringBefore('#')
-}
-
-private fun normalizeBangumiPath(value: String): String {
-    val suffixIndex = listOf(value.indexOf('?'), value.indexOf('#')).filter { it >= 0 }.minOrNull() ?: value.length
-    val rawPath = value.substring(0, suffixIndex)
-    val suffix = value.substring(suffixIndex)
-    val segments = mutableListOf<String>()
-    rawPath.split('/').forEach { segment ->
-        when (segment) {
-            "", "." -> Unit
-            ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
-            else -> segments += segment
-        }
-    }
-    return "/" + segments.joinToString("/") + suffix
-}
 
 private class BangumiContentImageException(message: String) : Exception(message)
 

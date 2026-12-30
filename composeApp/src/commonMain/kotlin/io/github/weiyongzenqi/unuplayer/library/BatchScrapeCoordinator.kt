@@ -2,12 +2,13 @@ package io.github.weiyongzenqi.unuplayer.library
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,9 +73,14 @@ class BatchScrapeCoordinator(
         concurrency: Int,
         reason: BatchScrapeReason,
     ): Boolean {
-        if (scrapeJob?.isActive == true) return false
+        if (reason == BatchScrapeReason.AFTER_SCAN && library.scanMode != ScanMode.ANCHOR) return false
+        if (!scope.isActive || scrapeJob?.isCompleted == false || _state.value.isRunning) return false
         stopRequested = false
         val runId = _state.value.runId + 1
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            runBatch(library, scraper, anchorOnly, concurrency, reason, runId)
+        }
+        scrapeJob = job
         _state.value = State(
             isRunning = true,
             libraryId = library.id,
@@ -83,9 +89,19 @@ class BatchScrapeCoordinator(
             reason = reason,
             runId = runId,
         )
-        scrapeJob = scope.launch {
-            runBatch(library, scraper, anchorOnly, concurrency, reason, runId)
+        // 即使用户在协程首次调度前停止，也要把空闲信号交给排队的批量任务。
+        job.invokeOnCompletion { cause ->
+            _state.update { current ->
+                if (current.runId != runId) current else current.copy(
+                    isRunning = false,
+                    isStopping = false,
+                    status = if (stopRequested || cause is CancellationException) {
+                        "已停止批量补刮：完成 ${current.completed}/${current.total}"
+                    } else current.status,
+                )
+            }
         }
+        job.start()
         return true
     }
 
@@ -117,7 +133,6 @@ class BatchScrapeCoordinator(
         reason: BatchScrapeReason,
         runId: Long,
     ) {
-        var cancelledByCaller = false
         try {
             val successful = scraper.scrapePendingInCoordinator(
                 library = library,
@@ -151,7 +166,6 @@ class BatchScrapeCoordinator(
                 )
             }
         } catch (cancelled: CancellationException) {
-            cancelledByCaller = true
             throw cancelled
         } catch (error: Throwable) {
             val detail = error.message
@@ -163,25 +177,6 @@ class BatchScrapeCoordinator(
                 if (current.runId != runId) current else current.copy(
                     status = detail?.let { "批量补刮失败：$it" } ?: "批量补刮失败",
                 )
-            }
-        } finally {
-            if (scrapeJob == currentCoroutineContext()[Job]) {
-                scrapeJob = null
-            }
-            _state.update { current ->
-                if (current.runId != runId) {
-                    current
-                } else {
-                    current.copy(
-                        isRunning = false,
-                        isStopping = false,
-                        status = if (stopRequested || cancelledByCaller) {
-                            "已停止批量补刮：完成 ${current.completed}/${current.total}"
-                        } else {
-                            current.status
-                        },
-                    )
-                }
             }
         }
     }

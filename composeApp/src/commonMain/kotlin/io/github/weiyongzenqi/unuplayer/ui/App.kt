@@ -1,6 +1,7 @@
 package io.github.weiyongzenqi.unuplayer.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -33,6 +34,7 @@ import io.github.weiyongzenqi.unuplayer.playback.sync.PlaybackSyncTrigger
 import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 import io.github.weiyongzenqi.unuplayer.ui.posterwall.AnimeScreen
 import io.github.weiyongzenqi.unuplayer.ui.recent.RecentPlayScreen
+import io.github.weiyongzenqi.unuplayer.ui.settings.PlaybackHistorySlot
 import io.github.weiyongzenqi.unuplayer.ui.settings.SettingsScreen
 import io.github.weiyongzenqi.unuplayer.ui.source.MediaSourceScreen
 import io.github.weiyongzenqi.unuplayer.webdav.WebDavConnectionRepository
@@ -158,7 +160,7 @@ fun App(
                         dependencies = dependencies,
                         posterWallEnabled = settings.posterWallEnabled,
                         imageCacheSizeMb = settings.posterWallImageCacheSizeMb,
-                        modifier = Modifier.fillMaxSize().padding(padding),
+                        modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
                     )
                 }
             }
@@ -296,6 +298,14 @@ private fun HomeTabs(
                             playbackRepo = dependencies.playbackRepository,
                             scheduleRepo = dependencies.scheduleRepository,
                             playbackSyncTrigger = dependencies.playbackSyncTrigger,
+                            historyContent = {
+                                PlaybackHistorySlot(
+                                    webDavRepository = dependencies.webDavRepository,
+                                    mediaServerService = dependencies.mediaServerConnectionService,
+                                    onPlay = onPlay,
+                                    onPlayMediaServer = onPlayMediaServer,
+                                )
+                            },
                         )
                     } else {
                         // 平台不支持: 降级提示

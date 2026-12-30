@@ -1,0 +1,192 @@
+<UserControl
+    x:Class="UnUPlayer.App.Library.LibraryWallView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:library="using:UnUPlayer.App.Library">
+    <Grid RowSpacing="4">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Border x:Name="Toolbar" Padding="8,6" BorderThickness="1" CornerRadius="10" SizeChanged="Toolbar_SizeChanged">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel x:Name="CountPanel" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8" Margin="3,0,6,0">
+                        <Border x:Name="AccentMark" CornerRadius="2" Width="3" Height="15"/>
+                        <TextBlock x:Name="CountLabel" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Text="我的收藏"/>
+                    </StackPanel>
+                    <Grid x:Name="Filters" Grid.Column="1" ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="Search" PlaceholderText="搜索番剧" AutomationProperties.Name="搜索番剧"
+                                 MinWidth="0" MaxLength="100" TextChanged="Search_TextChanged"/>
+                        <StackPanel x:Name="ScopeBar" Grid.Column="1" Orientation="Horizontal" Spacing="4" Visibility="Collapsed">
+                            <ComboBox x:Name="LibraryFilter" MinWidth="0" Width="145" HorizontalContentAlignment="Stretch"
+                                      AutomationProperties.Name="筛选刮削库" SelectionChanged="LibraryFilter_SelectionChanged"/>
+                            <Button x:Name="DefaultButton" Click="Default_Click" Padding="7,5" MinWidth="30">
+                                <FontIcon x:Name="DefaultIcon" Glyph="&#xE734;" FontSize="14"/>
+                            </Button>
+                        </StackPanel>
+                        <ComboBox x:Name="Sort" Grid.Column="2" AutomationProperties.Name="番剧排序"
+                                  Width="112" MinWidth="0" SelectedIndex="0" SelectionChanged="Sort_SelectionChanged">
+                            <ComboBoxItem Content="按月分组"/>
+                            <ComboBoxItem Content="名称排序"/>
+                            <ComboBoxItem Content="拼音排序"/>
+                            <ComboBoxItem Content="年份优先"/>
+                            <ComboBoxItem Content="最近扫描"/>
+                        </ComboBox>
+                    </Grid>
+                    <StackPanel x:Name="Actions" Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="5">
+                        <Button x:Name="ShelfButton" Padding="9,5" Click="Shelf_Click" AutomationProperties.Name="筛选收藏和隐藏的番剧">
+                            <FontIcon x:Name="ShelfIcon" Glyph="&#xE71C;" FontSize="14"/>
+                        </Button>
+                        <Button x:Name="IncrementalButton" Click="Incremental_Click" Padding="9,5"
+                                AutomationProperties.Name="增量扫描" ToolTipService.ToolTip="查找新番剧并补齐新增剧集">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE8E5;" FontSize="14"/>
+                                <TextBlock x:Name="IncrementalLabel" Text="增量扫描"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ScanButton" Click="Scan_Click" Padding="9,5"
+                                AutomationProperties.Name="扫描全部" ToolTipService.ToolTip="扫描全部刮削库">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon x:Name="ScanIcon" Glyph="&#xE72C;" FontSize="14"/>
+                                <TextBlock x:Name="ScanLabel" Text="全量扫描"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ManageButton" Click="Manage_Click" Padding="9,5" AutomationProperties.Name="管理刮削库"
+                                ToolTipService.ToolTip="管理库 · 编辑规则、单独扫描或移除索引">
+                            <FontIcon Glyph="&#xE713;" FontSize="14"/>
+                        </Button>
+                        <Button x:Name="AddButton" Click="Add_Click" Style="{StaticResource AccentButtonStyle}" Padding="9,5"
+                                AutomationProperties.Name="添加刮削库" ToolTipService.ToolTip="添加本地、WebDAV 或 SMB 刮削库">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE710;" FontSize="14"/>
+                                <TextBlock x:Name="AddLabel" Text="添加库"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+                <StackPanel x:Name="Feedback" Grid.Row="2" Spacing="2" Margin="0,4,0,0" Visibility="Collapsed">
+                    <ProgressBar x:Name="Progress" Visibility="Collapsed"/>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="Status" FontSize="12" TextTrimming="CharacterEllipsis" MaxLines="1" Opacity="0.8"
+                                   VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                        <ToggleButton x:Name="CurrentScanButton" Grid.Column="1" Content="仅看本轮"
+                                      Visibility="Collapsed" Padding="10,3" MinHeight="26" FontSize="12"
+                                      Click="CurrentScan_Click"
+                                      ToolTipService.ToolTip="只显示当前库本轮已预览的番剧。增量补集不一定产生预览。"/>
+                        <Button x:Name="RetryButton" Grid.Column="1" Content="重新读取" Visibility="Collapsed"
+                                Padding="10,4" Click="EmptyAction_Click"/>
+                    </Grid>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <GridView x:Name="Shows" Grid.Row="1" SelectionMode="None" IsItemClickEnabled="True"
+                  ItemClick="Shows_ItemClick" PreviewKeyDown="Shows_KeyDown" SizeChanged="Shows_SizeChanged" Loaded="Shows_Loaded"
+                  ContainerContentChanging="Shows_ContainerContentChanging"
+                  Background="Transparent" BorderThickness="0" Padding="0,0,12,8" ShowsScrollingPlaceholders="False">
+            <!-- 仅由边缘提示悬停，避免连续划过时整块底色和标题跟着明暗交替。 -->
+            <GridView.Resources>
+                <SolidColorBrush x:Key="GridViewItemBackgroundPointerOver" Color="Transparent"/>
+                <SolidColorBrush x:Key="GridViewItemForegroundPointerOver" Color="{ThemeResource TextFillColorPrimary}"/>
+                <SolidColorBrush x:Key="GridViewItemPointerOverBorderBrush" Color="{ThemeResource SystemAccentColor}" Opacity="0.65"/>
+            </GridView.Resources>
+            <GridView.ItemContainerTransitions>
+                <TransitionCollection/>
+            </GridView.ItemContainerTransitions>
+            <GridView.GroupStyle>
+                <GroupStyle>
+                    <GroupStyle.HeaderTemplate>
+                        <DataTemplate>
+                            <TextBlock FontWeight="SemiBold" FontSize="18" Margin="6,10,6,5"
+                                       DataContextChanged="MonthHeader_Changed"/>
+                        </DataTemplate>
+                    </GroupStyle.HeaderTemplate>
+                </GroupStyle>
+            </GridView.GroupStyle>
+            <GridView.ItemContainerStyle>
+                <Style TargetType="GridViewItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+                    <Setter Property="Padding" Value="0"/>
+                    <Setter Property="Margin" Value="0"/>
+                </Style>
+            </GridView.ItemContainerStyle>
+            <GridView.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <!-- 上下各预备一个视口，给高分屏滚动和反向滚动留出解码时间。 -->
+                    <ItemsWrapGrid Orientation="Horizontal" CacheLength="2"/>
+                </ItemsPanelTemplate>
+            </GridView.ItemsPanel>
+            <GridView.ItemTemplate>
+                <DataTemplate x:DataType="library:LibraryPosterCard">
+                    <Grid Margin="6" RowSpacing="6" AutomationProperties.Name="{x:Bind AccessibleTitle}"
+                          ContextRequested="Card_ContextRequested">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="48"/>
+                        </Grid.RowDefinitions>
+                        <Border CornerRadius="10" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <Grid>
+                                <StackPanel x:Name="PosterEmpty" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                            Spacing="9" Opacity="0.46" Visibility="Collapsed" IsHitTestVisible="False">
+                                    <FontIcon Glyph="&#xE8B2;" FontSize="26"/>
+                                    <TextBlock Text="暂无海报" FontSize="12"/>
+                                </StackPanel>
+                                <Image x:Name="PosterImage" Stretch="UniformToFill" IsHitTestVisible="False"
+                                       Loading="Poster_Loading" Loaded="Poster_Loaded" Unloaded="Poster_Unloaded"
+                                       DataContextChanged="Poster_DataContextChanged"/>
+                                <Border x:Phase="1" VerticalAlignment="Top" HorizontalAlignment="Left" CornerRadius="5" Background="#CD141721"
+                                        Margin="8" Padding="6" Visibility="{x:Bind FavoriteVisibility}">
+                                    <FontIcon Glyph="&#xE735;" Foreground="#FFFFD56F" FontSize="13"/>
+                                </Border>
+                                <Border x:Phase="1" VerticalAlignment="Top" HorizontalAlignment="Right" CornerRadius="5" Background="#D41B2437"
+                                        Margin="8" Padding="7,3" Visibility="{x:Bind BadgeVisibility}">
+                                    <TextBlock x:Phase="1" Text="{x:Bind SeasonBadge}" Foreground="White" FontWeight="SemiBold" FontSize="12"/>
+                                </Border>
+                                <Border VerticalAlignment="Bottom" HorizontalAlignment="Left" CornerRadius="5" Background="#B00B0D12"
+                                        Margin="9" Padding="7,3">
+                                    <TextBlock x:Phase="1" Text="{x:Bind EpisodeLabel}" Foreground="White" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <StackPanel Grid.Row="1" Spacing="2" Margin="2,0">
+                            <TextBlock x:Phase="1" Text="{x:Bind Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{x:Bind Title}"/>
+                            <TextBlock x:Phase="1" Text="{x:Bind MetaLine}" FontSize="12" Opacity="0.65" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Grid>
+                </DataTemplate>
+            </GridView.ItemTemplate>
+        </GridView>
+        <StackPanel x:Name="Empty" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="340">
+            <FontIcon x:Name="EmptyIcon" Glyph="&#xE8B2;" FontSize="32" Margin="0,0,0,6"/>
+            <TextBlock x:Name="EmptyTitle" FontSize="18" FontWeight="SemiBold" TextAlignment="Center"/>
+            <TextBlock x:Name="EmptyText" FontSize="13" Opacity="0.7" TextWrapping="Wrap" TextAlignment="Center"/>
+            <Button x:Name="EmptyAction" HorizontalAlignment="Center" Click="EmptyAction_Click" Margin="0,6,0,0"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

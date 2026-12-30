@@ -7,11 +7,13 @@ import io.github.weiyongzenqi.unuplayer.platform.AppLogger
 import io.github.weiyongzenqi.unuplayer.platform.LogLevel
 import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
 import io.ktor.client.HttpClient
-import io.ktor.client.request.header
-import io.ktor.client.request.prepareGet
+import io.github.weiyongzenqi.unuplayer.core.network.FileRedirectException
+import io.github.weiyongzenqi.unuplayer.core.network.resolveFileRedirect
+import io.github.weiyongzenqi.unuplayer.bangumi.ImageKind
+import io.github.weiyongzenqi.unuplayer.bangumi.withImageRedirects
+import io.github.weiyongzenqi.unuplayer.core.network.isCompleteFileResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
-import io.ktor.http.isSuccess
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 
@@ -132,66 +134,47 @@ object RemoteImageFetcher {
         if (effectiveMaxBytes <= 0L) {
             return ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.ExceededSizeLimit)
         }
-        var currentUrl = url
-        repeat(MAX_REDIRECTS + 1) {
-            // 目标主机仍在共享退避期则先等待: 只等被限流的 CDN, 不拖累其它主机(FP3-13);
-            // delay 可取消, 抢占/取消场景直接传播。
-            HostRateLimit.awaitUrl(currentUrl)
-            val result = runSuspendCatching {
-                httpClient.prepareGet(currentUrl) {
-                    header(HttpHeaders.Accept, "image/avif,image/webp,image/png,image/jpeg")
-                    io.github.weiyongzenqi.unuplayer.bangumi.bangumiImageRequestHeaders(currentUrl)
-                        .forEach { (name, value) -> header(name, value) }
-                }.execute { response ->
-                    if (response.status.value in 300..399) {
-                        val location = response.headers[HttpHeaders.Location]
-                        response.bodyAsChannel().cancel(null)
-                        return@execute ImageFetchResult.Redirect(resolveRedirect(currentUrl, location))
+        return runSuspendCatching {
+            httpClient.withImageRedirects(url, ImageKind.POSTER, MAX_REDIRECTS) { response ->
+                if (!response.isCompleteFileResponse) {
+                    val status = response.status.value
+                    val headers = response.headers
+                    response.bodyAsChannel().cancel(null)
+                    HostRateLimit.recordResponse(response.call.request.url.toString(), status, headers)
+                    if (CloudflareProtection.isBlocked(status, headers)) {
+                        return@withImageRedirects ImageFetchOutcome.Failure(
+                            ImageFetchOutcome.Reason.CloudflareBlocked(
+                                statusCode = status,
+                                cfRay = CloudflareProtection.cfRay(headers),
+                            ),
+                        )
                     }
-                    if (!response.status.isSuccess()) {
-                        val status = response.status.value
-                        val headers = response.headers
-                        response.bodyAsChannel().cancel(null)
-                        HostRateLimit.recordResponse(currentUrl, status, headers)
-                        if (CloudflareProtection.isBlocked(status, headers)) {
-                            return@execute ImageFetchResult.Failed(
-                                ImageFetchOutcome.Reason.CloudflareBlocked(
-                                    statusCode = status,
-                                    cfRay = CloudflareProtection.cfRay(headers),
-                                ),
-                            )
-                        }
-                        return@execute ImageFetchResult.Failed(ImageFetchOutcome.Reason.HttpError(status))
-                    }
-                    val contentType = response.headers[HttpHeaders.ContentType].orEmpty().substringBefore(';').lowercase()
-                    if (!contentType.startsWith("image/")) {
-                        response.bodyAsChannel().cancel(null)
-                        return@execute ImageFetchResult.Failed(ImageFetchOutcome.Reason.NotImageType(contentType))
-                    }
-                    val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-                    if (declaredLength != null && declaredLength > effectiveMaxBytes) {
-                        response.bodyAsChannel().cancel(null)
-                        return@execute ImageFetchResult.Failed(ImageFetchOutcome.Reason.ExceededSizeLimit)
-                    }
-                    when (val body = readLimitedImage(response.bodyAsChannel(), effectiveMaxBytes)) {
-                        is BodyReadResult.Ok -> ImageFetchResult.Body(body.bytes)
-                        BodyReadResult.Oversize -> ImageFetchResult.Failed(ImageFetchOutcome.Reason.ExceededSizeLimit)
-                        BodyReadResult.Empty -> ImageFetchResult.Failed(ImageFetchOutcome.Reason.ReadFailed)
-                    }
+                    return@withImageRedirects ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.HttpError(status))
                 }
-            }.getOrElse { error ->
-                ImageFetchResult.Failed(
-                    ImageFetchOutcome.Reason.NetworkError(error::class.simpleName ?: error.toString()),
-                )
+                val contentType = response.headers[HttpHeaders.ContentType].orEmpty().substringBefore(';').lowercase()
+                if (!contentType.startsWith("image/")) {
+                    response.bodyAsChannel().cancel(null)
+                    return@withImageRedirects ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.NotImageType(contentType))
+                }
+                val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                if (declaredLength != null && declaredLength > effectiveMaxBytes) {
+                    response.bodyAsChannel().cancel(null)
+                    return@withImageRedirects ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.ExceededSizeLimit)
+                }
+                when (val body = readLimitedImage(response.bodyAsChannel(), effectiveMaxBytes)) {
+                    is BodyReadResult.Ok -> ImageFetchOutcome.Success(body.bytes)
+                    BodyReadResult.Oversize -> ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.ExceededSizeLimit)
+                    BodyReadResult.Empty -> ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.ReadFailed)
+                }
             }
-            when (result) {
-                is ImageFetchResult.Body -> return ImageFetchOutcome.Success(result.bytes)
-                is ImageFetchResult.Redirect -> currentUrl = result.url
-                    ?: return ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.RedirectError("Location缺失或非法"))
-                is ImageFetchResult.Failed -> return ImageFetchOutcome.Failure(result.reason)
+        }.getOrElse { error ->
+            val reason = if (error is FileRedirectException) {
+                ImageFetchOutcome.Reason.RedirectError(error.message.orEmpty())
+            } else {
+                ImageFetchOutcome.Reason.NetworkError(error::class.simpleName ?: "未知异常")
             }
+            ImageFetchOutcome.Failure(reason)
         }
-        return ImageFetchOutcome.Failure(ImageFetchOutcome.Reason.RedirectError("次数超限(>${MAX_REDIRECTS}次)"))
     }
 
     // === 图片 CDN 限流退避（委托进程级 HostRateLimit） ===
@@ -211,73 +194,8 @@ object RemoteImageFetcher {
         HostRateLimit.resetForTest()
     }
 
-    internal fun resolveRedirect(baseUrl: String, location: String?): String? {
-        val target = location?.trim().orEmpty()
-        if (target.isEmpty()) return null
-        val base = parseHttpUrl(baseUrl) ?: return null
-        val origin = "${base.scheme}://${base.authority}"
-        val resolved = when {
-            target.startsWith("http://", true) || target.startsWith("https://", true) -> target
-            target.startsWith("//") -> "${base.scheme}:$target"
-            target.startsWith('/') -> origin + normalizePathAndSuffix(target)
-            target.startsWith('?') -> origin + base.path + target
-            target.startsWith('#') -> origin + base.path + target
-            else -> {
-                val directory = base.path.substringBeforeLast('/', missingDelimiterValue = "") + "/"
-                origin + normalizePathAndSuffix(directory + target)
-            }
-        }
-        val parsedResolved = parseHttpUrl(resolved) ?: return null
-        if (base.scheme == "https" && parsedResolved.scheme != "https") return null
-        return resolved
-    }
-
-    private fun parseHttpUrl(url: String): ParsedHttpUrl? {
-        val normalized = url.trim().substringBefore('#')
-        val schemeSeparator = normalized.indexOf("://")
-        if (schemeSeparator <= 0) return null
-        val scheme = normalized.substring(0, schemeSeparator).lowercase()
-        if (scheme != "http" && scheme != "https") return null
-        val remainder = normalized.substring(schemeSeparator + 3)
-        val authorityEnd = listOf(remainder.indexOf('/'), remainder.indexOf('?'))
-            .filter { it >= 0 }
-            .minOrNull() ?: remainder.length
-        val authority = remainder.substring(0, authorityEnd)
-        if (authority.isBlank()) return null
-        val pathAndQuery = remainder.substring(authorityEnd)
-        val path = pathAndQuery.substringBefore('?').takeIf { it.startsWith('/') } ?: "/"
-        return ParsedHttpUrl(scheme, authority, path)
-    }
-
-    private fun normalizePathAndSuffix(value: String): String {
-        val suffixIndex = listOf(value.indexOf('?'), value.indexOf('#'))
-            .filter { it >= 0 }
-            .minOrNull() ?: value.length
-        val rawPath = value.substring(0, suffixIndex)
-        val suffix = value.substring(suffixIndex)
-        val segments = mutableListOf<String>()
-        rawPath.split('/').forEach { segment ->
-            when (segment) {
-                "", "." -> Unit
-                ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
-                else -> segments += segment
-            }
-        }
-        val trailingSlash = rawPath.endsWith('/') && segments.isNotEmpty()
-        return "/" + segments.joinToString("/") + if (trailingSlash) "/$suffix" else suffix
-    }
-
-    private data class ParsedHttpUrl(
-        val scheme: String,
-        val authority: String,
-        val path: String,
-    )
-
-    private sealed interface ImageFetchResult {
-        data class Body(val bytes: ByteArray) : ImageFetchResult
-        data class Redirect(val url: String?) : ImageFetchResult
-        data class Failed(val reason: ImageFetchOutcome.Reason) : ImageFetchResult
-    }
+    internal fun resolveRedirect(baseUrl: String, location: String?): String? =
+        resolveFileRedirect(baseUrl, location)
 
     /** 响应体受控读取结果: Ok / 超限 / 空。 */
     private sealed interface BodyReadResult {
@@ -323,7 +241,7 @@ object RemoteImageFetcher {
 
 /**
  * 在线图片下载失败日志(两平台下载器共用, 成功不记防噪声):
- * `在线图片下载失败 url=<url> 原因=<reason>`; 命中 429 时额外附退避剩余毫秒。
+ * `在线图片下载失败 原因=<reason>`; 命中 429 时额外附退避剩余毫秒。
  */
 internal suspend fun logFetchFailure(
     logger: AppLogger?,
@@ -343,7 +261,7 @@ internal suspend fun logFetchFailure(
     }
     logger.appEvent(
         "online-image",
-        "在线图片下载失败 url=<$remoteUrl> 原因=<${reason.description}>$rateLimitNote",
+        "在线图片下载失败 原因=<${reason.description}>$rateLimitNote",
         LogLevel.WARN,
     )
 }

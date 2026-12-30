@@ -7,7 +7,6 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.ktor3.KtorNetworkFetcherFactory
 import io.github.weiyongzenqi.unuplayer.library.desktopImageMemoryCache
-import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
 import okhttp3.Dns
 import java.io.IOException
 import java.net.Inet4Address
@@ -83,14 +82,13 @@ internal class GatewayProxySelector(
     override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) { delegate?.connectFailed(uri, sa, ioe) }
 }
 
-/** 评论外链等继续使用原网络工厂；只有当前网关域名使用禁止重定向的严格客户端与有界并发。 */
+/** 图片统一受逐跳策略约束，只有当前网关额外使用全局并发限制。 */
 internal fun gatewayImageFetcherFactory(): Fetcher.Factory<Uri> = object : Fetcher.Factory<Uri> {
-    private val gateway = KtorNetworkFetcherFactory(httpClient = { createStrictHttpClient() })
-    private val external = KtorNetworkFetcherFactory()
+    private val network = KtorNetworkFetcherFactory(httpClient = { coilImageHttpClient.value })
     override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
         val url = data.toString()
         val isGateway = isGatewayEndpointUrl(url)
-        val delegate = (if (isGateway) gateway else external).create(data, options, imageLoader) ?: return null
+        val delegate = network.create(data, options, imageLoader) ?: return null
         return if (isGateway) GatewayImageFetcher(delegate, url) else delegate
     }
 }

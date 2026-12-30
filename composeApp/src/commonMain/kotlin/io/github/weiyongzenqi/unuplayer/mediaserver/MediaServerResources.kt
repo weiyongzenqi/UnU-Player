@@ -105,6 +105,7 @@ internal fun buildImageRequest(
     return MediaServerImageRequest(
         url = url,
         headers = authenticationHeaders,
+        resourcePolicy = MediaServerResourcePolicy(session.apiBaseUrl, session.accessToken),
         cacheKey = buildImageCacheKey(
             vendor = session.vendor,
             serverId = session.serverId,
@@ -200,6 +201,8 @@ private val RESERVED_PLAYBACK_HEADERS = setOf(
     "keep-alive",
     "proxy-authorization",
     "proxy-connection",
+    "range",
+    "if-range",
     "te",
     "trailer",
     "transfer-encoding",

@@ -5,8 +5,30 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
+
+/** SQLite 释放写锁后才执行 afterCommit。所有写入串行到通知结束，避免下一笔删除读到旧版本。 */
+internal class PlaybackHistoryWrites {
+    private val mutex = Mutex()
+    private val version = MutableStateFlow(0L)
+    val changeVersion = version.asStateFlow()
+
+    suspend fun <T> serialized(block: () -> T): T = mutex.withLock { block() }
+
+    fun notifyChanged() {
+        version.update { it + 1L }
+    }
+
+    /** 仅在串行写事务内部调用。无条件删除沿用原仓库接口。 */
+    fun deleteIfCurrent(expectedVersion: Long?, delete: () -> Unit): Boolean {
+        if (expectedVersion != null && expectedVersion != version.value) return false
+        delete()
+        return true
+    }
+}
 
 /**
  * 播放记录仓库 SQLDelight 实现(androidMain)。
@@ -17,12 +39,11 @@ import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 class PlaybackRecordRepositoryImpl private constructor(
     private val queries: PlaybackQueries,
 ) : PlaybackRecordRepository {
-    private val mutableChangeVersion = MutableStateFlow(0L)
-    override val changeVersion = mutableChangeVersion.asStateFlow()
+    private val writes = PlaybackHistoryWrites()
+    override val changeVersion = writes.changeVersion
 
-    private fun notifyChanged() {
-        mutableChangeVersion.update { it + 1L }
-    }
+    private suspend fun <T> write(block: () -> T): T =
+        withContext(Dispatchers.IO) { writes.serialized(block) }
 
     override suspend fun getByMediaKey(mediaKey: String): PlaybackRecord? =
         withContext(Dispatchers.IO) { queries.getByMediaKey(mediaKey).executeAsOneOrNull() }
@@ -41,7 +62,7 @@ class PlaybackRecordRepositoryImpl private constructor(
         mediaKey: String, positionMs: Long, durationMs: Long,
         watchProgress: Double, isCompleted: Long, lastPlayedAt: Long,
     ) {
-        withContext(Dispatchers.IO) {
+        write {
             // 双表写同事务: 与 deleteByKey/deleteAll 的 T1-m1 纪律一致, 避免进程在两条之间
             // 被杀留两表 last_played_at 不一致(续播决策读到混合状态)。
             queries.transaction {
@@ -61,13 +82,13 @@ class PlaybackRecordRepositoryImpl private constructor(
                     last_played_at = lastPlayedAt,
                     media_key = mediaKey,
                 )
-                afterCommit(::notifyChanged)
+                afterCommit(writes::notifyChanged)
             }
         }
     }
 
     override suspend fun upsert(record: PlaybackRecord) {
-        withContext(Dispatchers.IO) {
+        write {
             // P3㉓: 事务内两段 upsert(先逐字段 update 后 insert-if-absent), id 保持稳定。
             // 原 INSERT OR REPLACE 冲突时删旧插新致 id 抖动; ON CONFLICT DO UPDATE 需 SQLite 3.24+
             // 而 API26 系统库仅 3.18, 故用全版本兼容的 INSERT OR IGNORE + UPDATE 组合。语义见 playback.sq 注释。
@@ -148,7 +169,7 @@ class PlaybackRecordRepositoryImpl private constructor(
 
     /** B-1: 播放入口专用 upsert, sync_version 由 SQL 原子 +1(见 playback.sq upsertEntry*)。 */
     override suspend fun upsertEntry(record: PlaybackRecord) {
-        withContext(Dispatchers.IO) {
+        write {
             queries.transaction {
                 queries.upsertEntryUpdateIfNewer(
                     source_kind = record.source_kind,
@@ -221,7 +242,7 @@ class PlaybackRecordRepositoryImpl private constructor(
     override suspend fun updatePosition(
         mediaKey: String, positionMs: Long, watchProgress: Double, lastPlayedAt: Long,
     ) {
-        withContext(Dispatchers.IO) {
+        write {
             // 双表写同事务(同 finishPlayback 的 T1-m1 一致性纪律)。
             queries.transaction {
                 queries.updatePosition(
@@ -244,7 +265,7 @@ class PlaybackRecordRepositoryImpl private constructor(
         mediaKey: String, episodeId: Long, animeId: Long,
         animeTitle: String, episodeTitle: String, matchMethod: String,
     ) {
-        withContext(Dispatchers.IO) {
+        write {
             queries.transaction {
                 queries.updateDanmaku(
                     danmaku_episode_id = episodeId,
@@ -275,25 +296,28 @@ class PlaybackRecordRepositoryImpl private constructor(
         }
 
     override suspend fun deleteByKey(mediaKey: String) {
-        withContext(Dispatchers.IO) {
-            // 两条 DELETE 同事务: 避免进程在两条之间被杀留 EpisodeProgress 孤儿行,
-            // 致清历史后重播同集仍从旧进度续播(T1-m1)。
-            queries.transaction {
-                queries.deletePlaybackWithTombstones(mediaKey, platformTimeMillis())
-                afterCommit(::notifyChanged)
-            }
-        }
+        deleteHistory(null) { deletePlaybackWithTombstones(mediaKey, platformTimeMillis()) }
     }
 
     override suspend fun deleteAll() {
-        withContext(Dispatchers.IO) {
-            // 两条 DELETE 同事务: 避免进程在两条之间被杀留 EpisodeProgress 孤儿行(T1-m1)。
-            queries.transaction {
-                queries.clearPlaybackHistoryAndAdvanceEpoch()
-                afterCommit(::notifyChanged)
+        deleteHistory(null) { clearPlaybackHistoryAndAdvanceEpoch() }
+    }
+
+    internal suspend fun deleteByKeyIfCurrent(mediaKey: String, expectedVersion: Long): Boolean =
+        deleteHistory(expectedVersion) { deletePlaybackWithTombstones(mediaKey, platformTimeMillis()) }
+
+    internal suspend fun deleteAllIfCurrent(expectedVersion: Long): Boolean =
+        deleteHistory(expectedVersion) { clearPlaybackHistoryAndAdvanceEpoch() }
+
+    private suspend fun deleteHistory(expectedVersion: Long?, delete: PlaybackQueries.() -> Unit): Boolean =
+        write {
+            queries.transactionWithResult {
+                writes.deleteIfCurrent(expectedVersion) {
+                    queries.delete()
+                    afterCommit(writes::notifyChanged)
+                }
             }
         }
-    }
 
     override suspend fun count(): Long =
         withContext(Dispatchers.IO) { queries.count().executeAsOne() }
@@ -348,20 +372,20 @@ class PlaybackRecordRepositoryImpl private constructor(
     }
 
     override suspend fun applySyncMergeBatch(batch: PlaybackSyncMergeBatch): PlaybackSyncMergeResult =
-        withContext(Dispatchers.IO) { queries.applyPlaybackSyncMergeBatch(batch, ::notifyChanged) }
+        write { queries.applyPlaybackSyncMergeBatch(batch, writes::notifyChanged) }
 
     override suspend fun applyMergedRecord(record: PlaybackRecord) {
-        withContext(Dispatchers.IO) {
+        write {
             queries.transaction {
                 queries.writeSyncRecord(record)
                 queries.deletePlaybackRecordTombstone(record.media_key)
-                afterCommit(::notifyChanged)
+                afterCommit(writes::notifyChanged)
             }
         }
     }
 
     override suspend fun applyMergedEpisodeProgress(progress: EpisodeProgress) {
-        withContext(Dispatchers.IO) {
+        write {
             queries.transaction {
                 queries.writeSyncProgress(progress)
                 queries.deleteEpisodeProgressTombstone(
@@ -369,7 +393,7 @@ class PlaybackRecordRepositoryImpl private constructor(
                     progress.season_number,
                     progress.episode_number,
                 )
-                afterCommit(::notifyChanged)
+                afterCommit(writes::notifyChanged)
             }
         }
     }

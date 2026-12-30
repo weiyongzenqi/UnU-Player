@@ -236,6 +236,8 @@ fun PlayerScreen(
     initialPositionMs: Long = 0L,
     /** 仅在播放器进程内持有的媒体服务器计划/报告器，不进入 Intent 或 SavedState。 */
     mediaServerPlayback: MediaServerPreparedPlayback? = null,
+    /** 从已登记的稳定地址独立取样，不得改用临时播放地址。 */
+    webDavHash: (suspend () -> Pair<Long, String>?)? = null,
     recognizeAnime: Boolean = true,
     animePortraitPlaybackEnabled: Boolean = true,
     animePortraitCommentsHiddenByDefault: Boolean = false,
@@ -293,14 +295,16 @@ fun PlayerScreen(
     subtitleLanguagePreference: String = "sc",
     // 基础匹配失败时自动拉起手动匹配弹窗开关(关后需用户手动点按钮)
     danmakuAutoManualMatch: Boolean = true,
-    /** WebDAV 错误重试需重新解析可能已过期的 30x 签名 URL，并重建 init-only HTTP 选项。 */
+    /** 远程播放重试时重新获取签名地址，并重建 init-only HTTP 选项。 */
     onReloadPlayback: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     require(initialPositionMs >= 0L) { "初始播放位置不能为负数" }
-    mediaServerPlayback?.plan?.let { plan ->
-        require(httpRedirectPolicy == HttpRedirectPolicy.DENY) { "媒体服务器播放必须拒绝 HTTP 重定向" }
-        require(plan.url == playUrl && plan.headers == playHeaders) { "媒体服务器播放参数与计划不一致" }
+    mediaServerPlayback?.let { playback ->
+        val plan = playback.plan
+        val stream = playback.stream
+        require(stream.redirectPolicy == httpRedirectPolicy &&
+            stream.url == playUrl && stream.headers == playHeaders) { "媒体服务器播放参数与计划不一致" }
         require(plan.vendor.sourceKind == playSourceKind) { "媒体服务器来源类型与计划不一致" }
         require(mediaKey == plan.historyMediaKey) {
             "媒体服务器播放必须使用稳定媒体键"
@@ -412,7 +416,7 @@ fun PlayerScreen(
     // 直连模式: appId/secret 签名直连弹弹。两者皆未配置返回 null, 弹幕模块短路。
     val dandanplayApi = remember(dandanplayAppId, dandanplayAppSecret, dandanplayUseProxy) {
         if (dandanplayUseProxy) {
-            DandanplayApi(baseUrl = DandanplayProxyConfig.proxyUrl(), proxyApiKey = DandanplayProxyConfig.apiKey())
+            DandanplayProxyConfig.createApi()
         } else if (dandanplayAppId.isNotBlank()) {
             DandanplayApi(dandanplayAppId, dandanplayAppSecret)
         } else null
@@ -433,11 +437,16 @@ fun PlayerScreen(
     // 手动匹配 onConfirm 存缓存, 都用同一份 hash, 避免重复算。
     // 缓存 key 用 hash(文件指纹稳定); 本地 playUrl 保持 content://, 由引擎内部临时转 fdclose://。
     suspend fun computeHash(): Pair<Long, String>? = withContext(Dispatchers.IO) {
-        // 媒体服务器: 与播放同安全约束的专用哈希(认证头随行 + 拒绝全部 30x),
-        // 不走会自动跟随重定向的共享客户端; 哈希命中后弹幕三级匹配(hash/文件名/手动)照常。
+        // 从原站重新签发独立的 Range 请求，不把播放认证头拼到临时 CDN 地址上。
         mediaServerPlayback?.let { playback ->
-            return@withContext remoteHashForMediaServer(playUrl, playback.plan.headers)
+            return@withContext remoteHashForMediaServer(
+                playback.plan.url,
+                playback.plan.headers,
+                allowCredentials = playback.resourcePolicy::allowCredentials,
+                guard = playback.resourcePolicy::guard,
+            )
         }
+        webDavHash?.let { return@withContext runSuspendCatching { it() }.getOrNull() }
         val authHeader = playHeaders["Authorization"] ?: ""
         when {
             playSourceKind == MediaSourceKind.SMB && smbRepository != null ->
@@ -610,8 +619,8 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(mediaServerPlayback, playbackLoadGeneration) {
-        val plan = mediaServerPlayback?.plan ?: return@LaunchedEffect
-        if (plan.externalSubtitles.isEmpty()) return@LaunchedEffect
+        val playback = mediaServerPlayback ?: return@LaunchedEffect
+        if (playback.plan.externalSubtitles.isEmpty()) return@LaunchedEffect
         // U-5: 谓词补 ERROR 并早退(与桌面 DesktopPlayerScreen 同款): 首次 load 即失败且
         // 用户不点重试时, 旧谓词永不满足, 本 effect 挂起至 dispose。
         engine.state.first {
@@ -619,15 +628,13 @@ fun PlayerScreen(
                 it.status == PlaybackStatus.PLAYING || it.status == PlaybackStatus.ERROR
         }
         if (engine.state.value.status == PlaybackStatus.ERROR) return@LaunchedEffect
-        plan.externalSubtitles.forEach { subtitle ->
-            engine.addExternalSubtitle(subtitle.url, subtitle.title ?: subtitle.language)
-        }
+        playback.loadServerSubtitles(tempFileSession, engine::addExternalSubtitle)
     }
 
     // === 播放记录: 续播 + 进度节流写入(3b) ===
     val recordRepo = remember { PlaybackRecordRepositoryImpl.get(context) }
     val isWebDavMedia = playSourceKind == MediaSourceKind.WEBDAV
-    val mediaIdentityUrl = if (isWebDavMedia) recordUrl else playUrl
+    val mediaIdentityUrl = mediaServerPlayback?.plan?.url?.substringBefore('?') ?: if (isWebDavMedia) recordUrl else playUrl
     // recordKey: 优先用 source 层算的"导航位置"key(webdav:{connId}:{path} / local:{contentUri});
     // 外部 Intent 拉起无导航上下文 -> mediaKey=null, fallback 用 url/contentUri(仍可记, 仅与浏览进入的记录不互通)
     val recordKey = mediaKey ?: if (isWebDavMedia) mediaIdentityUrl else (contentUri ?: playUrl)
@@ -2026,10 +2033,10 @@ fun PlayerScreen(
             PlaybackErrorOverlay(
                 error = errMsg,
                 onRetry = {
-                    if (isWebDavMedia && onReloadPlayback != null) {
+                    if ((isWebDavMedia || mediaServerPlayback != null) && onReloadPlayback != null) {
                         onReloadPlayback()
                     } else {
-                        // 普通来源保留原引擎重载；WebDAV 则由 Activity 重新准备 URL 和 init-only 头。
+                        // 普通来源保留原引擎重载，远端签名则由 Activity 重新准备。
                         scope.launch {
                             resumeReady = false
                             withContext(Dispatchers.IO) {

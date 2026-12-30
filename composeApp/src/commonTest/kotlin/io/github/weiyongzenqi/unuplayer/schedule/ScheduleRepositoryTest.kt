@@ -1,10 +1,74 @@
 package io.github.weiyongzenqi.unuplayer.schedule
 
+import io.github.weiyongzenqi.unuplayer.library.LibraryShowTitle
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class ScheduleRepositoryTest {
+
+    @Test
+    fun `周表预览详情按条目身份跟随跨日补全且不覆盖其他入口`() {
+        val preview = scheduleEntry(100L).copy(isWeeklyPreview = true)
+        val complete = preview.copy(
+            weekday = 7,
+            animeId = 300L,
+            tmdbId = 400L,
+            libraryMatch = scheduleMatch(subjectId = 100L, showId = 1L, libraryId = 10L),
+            isWeeklyPreview = false,
+        )
+        val weekly = ScheduleDetailSelection(preview, fromWeek = true)
+        assertEquals(preview, weekly.resolve(listOf(scheduleEntry(101L))))
+        val updated = listOf(scheduleEntry(101L), complete)
+        assertEquals(complete, weekly.resolve(updated))
+        val search = scheduleEntry(100L).copy(title = "搜索结果")
+        assertEquals(search, ScheduleDetailSelection(search, fromWeek = false).resolve(updated))
+    }
+
+    @Test
+    fun `预览合并已有标记后仍拒绝写入且完整周表不复活已删除标记`() {
+        val complete = scheduleEntry(100L, animeId = 300L, tmdbId = 400L).copy(weekday = 7)
+        val existing = requireNotNull(complete.toScheduleWatchOrNull(42L, ScheduleStatus.WATCHING))
+        val preview = ScheduleSnapshot(listOf(scheduleEntry(100L).copy(isWeeklyPreview = true)), 43L)
+            .withScheduleWatchStatuses(listOf(existing)).entries.single()
+        assertEquals(ScheduleStatus.WATCHING, preview.status)
+        for (status in ScheduleStatus.entries) assertNull(preview.toScheduleWatchOrNull(44L, status))
+        val latest = ScheduleSnapshot(listOf(complete), 43L).withScheduleWatchStatuses(emptyList()).entries.single()
+        assertEquals(ScheduleStatus.NONE, latest.status)
+        assertEquals(existing.copy(watchedAt = 45L, status = ScheduleStatus.WANT), latest.toScheduleWatchOrNull(45L, ScheduleStatus.WANT))
+    }
+
+    @Test
+    fun `标题索引合并同名别名且不匹配短标题`() {
+        val index = ScheduleTitleIndex(listOf(LibraryShowTitle(1L, 10L, "Frieren Season 1"), LibraryShowTitle(2L, 20L, "ABC")))
+        val entry = scheduleEntry(100L).copy(title = "Frieren", originalTitle = "FRIEREN")
+        val hint = requireNotNull(index.hint(entry))
+        assertEquals(1L, hint.showId)
+        assertEquals(ScheduleLibraryMatchSource.TITLE_HINT, hint.source)
+        assertNull(index.hint(entry.copy(title = "abc", originalTitle = null)))
+    }
+
+    @Test
+    fun `标题索引遇到跨库重名或两种语言指向不同条目时保持歧义`() {
+        val entry = scheduleEntry(100L).copy(title = "葬送的芙莉莲", originalTitle = "Frieren")
+        val first = LibraryShowTitle(1L, 10L, "Frieren")
+        val second = LibraryShowTitle(2L, 20L, "FRIEREN Season 1")
+        val third = LibraryShowTitle(3L, 30L, "葬送的芙莉莲")
+        assertNull(ScheduleTitleIndex(listOf(first, second)).hint(entry))
+        assertNull(ScheduleTitleIndex(listOf(first, third)).hint(entry))
+        assertNull(ScheduleTitleIndex(listOf(first, second, third)).hint(entry))
+    }
+
+    @Test
+    fun `周表缓存按最新标记合并且取消标记不污染原始快照`() {
+        val entry = scheduleEntry(100L).copy(status = ScheduleStatus.NONE, watched = false)
+        val base = ScheduleSnapshot(listOf(entry), 42L)
+        val watch = requireNotNull(entry.toScheduleWatchOrNull(43L, ScheduleStatus.WATCHING))
+        val marked = base.withScheduleWatchStatuses(listOf(watch))
+        assertEquals(entry.copy(watched = true, status = ScheduleStatus.WATCHING), marked.entries.single())
+        assertEquals(base, marked.withScheduleWatchStatuses(emptyList()))
+        assertEquals(entry, base.entries.single())
+    }
 
     @Test
     fun `时间表搜索记录最近优先去重并保持有界`() {

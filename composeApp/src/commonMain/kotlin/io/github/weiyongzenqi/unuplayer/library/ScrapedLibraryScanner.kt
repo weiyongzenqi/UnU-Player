@@ -1,5 +1,7 @@
 package io.github.weiyongzenqi.unuplayer.library
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -89,7 +91,8 @@ class ScrapedLibraryScanner(
     /** 区分可安全接纳的季度与读取/识别失败；失败季度必须保留数据库旧值。 */
     private sealed interface SeasonProcessResult {
         data class Success(val data: SeasonScanData) : SeasonProcessResult
-        data object Skipped : SeasonProcessResult
+        /** 无法安全合并时整部停写，避免其他同号目录覆盖此季。 */
+        data object Aborted : SeasonProcessResult
         data object Failed : SeasonProcessResult
     }
 
@@ -211,7 +214,7 @@ class ScrapedLibraryScanner(
         }
         if (library.scanMode == ScanMode.ANCHOR) {
             val anchorEntry = entries.findAnchor(library.anchorFilenames)
-            val directVideos = entries.filter { !it.isDirectory && isVideoFile(it.name) }
+            val directVideos = entries.filter(::isDirectEpisode)
             val seasonProbes = probeSeasonDirectories(entries)
             val likelySeasonProbes = seasonProbes.filter {
                 it.representsShowSeason &&
@@ -225,8 +228,8 @@ class ScrapedLibraryScanner(
                 return makeResult(onStopRequested())
             }
             if (anchorEntry != null || directVideos.isNotEmpty() || selectedSeasonProbes.isNotEmpty()) {
-                val directSeasonNumber = if (directVideos.isNotEmpty() && selectedSeasonProbes.isEmpty()) {
-                    resolveDirectSeasonNumber(showPath) ?: return makeResult(onStopRequested())
+                val directSeasonNumber = if (directVideos.isNotEmpty()) {
+                    resolveDirectSeasonNumber(showPath, directVideos, refresh = true) ?: return makeResult(onStopRequested())
                 } else {
                     seasonNumberHint(pathLeafName(showPath)) ?: 1
                 }
@@ -396,7 +399,7 @@ class ScrapedLibraryScanner(
         // ANCHOR 先按“锚点/直接视频/季目录内容”判定目录角色，避免把“第N季/番剧名/视频”外层误作番剧。
         if (library.scanMode == ScanMode.ANCHOR) {
             val anchorEntry = entries.findAnchor(library.anchorFilenames)
-            val directVideos = entries.filter { !it.isDirectory && isVideoFile(it.name) }
+            val directVideos = entries.filter(::isDirectEpisode)
             val entriesToProbe = if (force || knownShowPaths.isEmpty()) {
                 entries
             } else {
@@ -416,9 +419,13 @@ class ScrapedLibraryScanner(
             if (isShow) {
                 // 任一候选季读取失败时保持旧番剧数据，避免强制重扫用残缺季度覆盖。
                 if (seasonProbes.any { it.entries == null }) return emptySequence()
-                val directSeasonNumber = task.inheritedSeasonNumber
-                    ?: seasonNumberHint(pathLeafName(task.path))
-                    ?: 1
+                val directSeasonNumber = if (directVideos.isNotEmpty()) {
+                    task.inheritedSeasonNumber
+                        ?: resolveDirectSeasonNumber(task.path, directVideos, refresh = false)
+                        ?: return emptySequence()
+                } else {
+                    task.inheritedSeasonNumber ?: seasonNumberHint(pathLeafName(task.path)) ?: 1
+                }
                 processAnchorShow(
                     showPath = task.path,
                     entries = entries,
@@ -509,27 +516,35 @@ class ScrapedLibraryScanner(
         }
         val seasonsData = mutableListOf<SeasonScanData>()
         val seenSeasonNumbers = mutableSetOf<Int>()
+        val hasDirectEpisodes = entries.any(::isDirectEpisode)
         var hadSeasonFailure = false
-        for (seasonDir in seasonDirs) {
-            if (onStop() || timedOut()) return
-            when (val result = processSeason(seasonDir, entries, onStop, parentTitleHints)) {
+        // 直属视频和季目录可并存。两者共用季号去重，冲突时不能根据目录枚举顺序覆盖旧索引。
+        suspend fun collectSeason(seasonDir: MediaEntry, direct: Boolean): Boolean {
+            if (onStop() || timedOut()) return false
+            when (val result = processSeason(seasonDir, entries, onStop, parentTitleHints, direct)) {
                 is SeasonProcessResult.Success -> {
                     val seasonNumber = result.data.nfo.seasonNumber
                     if (!seenSeasonNumbers.add(seasonNumber)) {
-                        // D-P2-7: "Season 1"+"Season 01" 同号重复目录, UNIQUE(show_id, season_number)
-                        // 冲突会让 upsertShow 的 transactionWithResult 整部回滚失败。
-                        // 按季号去重, 保留第一个目录, 重复目录跳过并记录。
-                        recordError("跳过重复季目录 ${seasonDir.path}: 季号 $seasonNumber 已由其他目录提供")
-                    } else {
-                        seasonsData.add(result.data)
+                        recordError("季号 $seasonNumber 存在多个来源，已保留原索引")
+                        return false
                     }
+                    seasonsData.add(result.data)
                 }
-                SeasonProcessResult.Skipped -> continue
+                SeasonProcessResult.Aborted -> return false
                 SeasonProcessResult.Failed -> {
+                    // 失败目录的真实季号未知。按季替换仍可能用一条直属视频清空同号的整季旧记录。
+                    if (hasDirectEpisodes) return false
                     hadSeasonFailure = true
-                    continue
                 }
             }
+            return true
+        }
+        if (hasDirectEpisodes) {
+            val folder = MediaEntry(pathLeafName(showPath), showPath, true)
+            if (!collectSeason(folder, direct = true)) return
+        }
+        for (seasonDir in seasonDirs) {
+            if (!collectSeason(seasonDir, direct = false)) return
         }
 
         if (hadSeasonFailure && !showAlreadyExists) {
@@ -540,6 +555,7 @@ class ScrapedLibraryScanner(
 
         val folderName = pathLeafName(showPath)
         repositoryWriteMutex.withLock {
+            if (onStop() || timedOut()) return
             runCatchingPreservingCancellation {
                 repo.upsertShow(
                     libraryId = library.id, sourceKind = library.sourceKind, tmdbId = tvshow.tmdbId,
@@ -572,15 +588,16 @@ class ScrapedLibraryScanner(
         showEntries: List<MediaEntry>,
         onStop: () -> Boolean,
         parentTitleHints: List<String>,
+        direct: Boolean = false,
     ): SeasonProcessResult {
-        val seasonEntries = withLimit {
+        val seasonEntries = if (direct) showEntries else withLimit {
             runCatchingPreservingCancellation { source.listFolderAll(seasonDir.path) }.getOrElse {
                 recordError("读取季度目录 ${seasonDir.path} 失败", it)
                 return@withLimit null
             }
         }
         if (seasonEntries == null) return SeasonProcessResult.Failed
-        val seasonIndex = computeCpu { indexSeasonEntries(seasonEntries) }
+        val seasonIndex = computeCpu { indexSeasonEntries(seasonEntries, direct) }
         val videoFiles = seasonIndex.videoFiles
 
         // season.nfo 优先；Ani-RSS 在 TMDB 合并季不存在时可能只留下显式季目录、视频与 bangumi.ini。
@@ -595,6 +612,8 @@ class ScrapedLibraryScanner(
                 recordError("season.nfo 无法解析: ${seasonNfoEntry.path}")
                 return SeasonProcessResult.Failed
             }
+        } else if (direct) {
+            null // 读取单集 NFO 后再统一判定，普通数字文件名不能抢先固定为第一季。
         } else {
             val canInferSeason = canInferSeasonNfoForShow(parentTitleHints, seasonDir.name)
             computeCpu {
@@ -612,10 +631,6 @@ class ScrapedLibraryScanner(
             text?.let { content -> computeCpu { NfoParser.parseBangumiIni(content) } }
         }
 
-        // season poster: seasonXX-poster.jpg 在番剧文件夹(showEntries)按 seasonNumber 匹配
-        val seasonPosterName = "season${seasonNfo.seasonNumber.toString().padStart(2, '0')}-poster.jpg"
-        val seasonPosterPath = showEntries.findFile(seasonPosterName)?.path
-
         // 剧集: .mkv + 同名 .nfo + 同名 -thumb.jpg
         data class PendingEpisode(
             val video: MediaEntry,
@@ -623,24 +638,63 @@ class ScrapedLibraryScanner(
             val thumbPath: String?,
             val candidateNumber: Int?,
         )
-        val pending = mutableListOf<PendingEpisode>()
-        for (video in videoFiles) {
-            if (onStop()) return SeasonProcessResult.Failed
+        suspend fun readEpisode(video: MediaEntry): PendingEpisode? {
             val baseName = video.name.substringBeforeLast('.')
             val nfoEntry = seasonIndex.firstFile("$baseName.nfo")
             val thumbEntry = seasonIndex.firstFile("$baseName-thumb.jpg")
+                ?: seasonIndex.firstFile("$baseName-thumb.jpeg")
+                ?: seasonIndex.firstFile("$baseName-thumb.png")
+                ?: seasonIndex.firstFile("$baseName-thumb.webp")
             val episodeNfo = nfoEntry?.let {
-                val xml = withLimit { source.readTextFile(it.path) }
-                xml?.let { content -> computeCpu { NfoParser.parseEpisodeNfo(content) } }
+                // 未列出的 NFO 可缺省。已列出却读不到时保留原索引，防止空标题覆盖旧数据。
+                val xml = runCatchingPreservingCancellation {
+                    withLimit {
+                        if (onStop() || timedOut()) null else source.readTextFile(it.path)
+                    }
+                }.getOrNull()
+                if (xml == null) {
+                    if (!onStop() && !timedOut()) recordError("读取单集 NFO 失败，已保留原索引")
+                    return null
+                }
+                computeCpu { NfoParser.parseEpisodeNfo(xml) }
             }
-            pending += PendingEpisode(
+            return PendingEpisode(
                 video = video,
                 parsedNfo = episodeNfo,
                 thumbPath = thumbEntry?.path,
-                candidateNumber = episodeNfo?.episode ?: EpisodeNumberExtractor.extractEpisode(video.name),
+                candidateNumber = episodeNfo?.episode ?: episodeNumberFromVideo(video.name),
             )
         }
+        // 单个大季也能利用网络并发。所有目录仍共用 withLimit 的总预算，按枚举顺序分配稳定集号。
+        val width = if (source.kind == MediaSourceKind.WEBDAV) config.concurrency.coerceIn(1, 4) else 1
+        val pending = ArrayList<PendingEpisode>(videoFiles.size)
+        for (start in videoFiles.indices step width) {
+            if (onStop() || timedOut()) return SeasonProcessResult.Failed
+            val end = minOf(start + width, videoFiles.size)
+            val batch = videoFiles.subList(start, end)
+            if (batch.size == 1 || batch.none { seasonIndex.firstFile(it.name.substringBeforeLast('.') + ".nfo") != null }) {
+                for (video in batch) pending += readEpisode(video) ?: return SeasonProcessResult.Aborted
+            } else {
+                val results = coroutineScope { batch.map { async { readEpisode(it) } }.awaitAll() }
+                for (item in results) pending += item ?: return SeasonProcessResult.Aborted
+            }
+        }
+        if (onStop() || timedOut()) return SeasonProcessResult.Failed
 
+        val resolved = seasonNfo ?: run {
+            val fileSeasons = videoFiles.mapNotNull { EpisodeNumberExtractor.extractSeason(it.name) }.distinct()
+            val folderHint = seasonNumberHint(seasonDir.name)
+                ?: pathParentLeafName(seasonDir.path)?.let(::seasonNumberHint)
+            val declared = pending.mapNotNull { it.parsedNfo?.season }.distinct()
+            if (fileSeasons.size > 1 || (fileSeasons.isEmpty() && folderHint == null &&
+                    (declared.size > 1 || declared.any { it !in 0..999 }))) {
+                recordError("直属剧集季号不一致，已保留原索引")
+                return SeasonProcessResult.Failed
+            }
+            SeasonNfo(fileSeasons.singleOrNull() ?: folderHint ?: declared.singleOrNull() ?: 1, null, null, null)
+        }
+        val seasonPosterName = "season${resolved.seasonNumber.toString().padStart(2, '0')}-poster.jpg"
+        val seasonPosterPath = showEntries.findFile(seasonPosterName)?.path
         val assignedNumbers = computeCpu {
             assignStableEpisodeNumbers(
                 candidates = pending.map { it.candidateNumber },
@@ -650,9 +704,9 @@ class ScrapedLibraryScanner(
         val episodes = mutableListOf<Pair<EpisodeNfo, EpisodeFile>>()
         pending.forEachIndexed { index, item ->
             val finalNumber = assignedNumbers[index]
-            val finalNfo = item.parsedNfo?.copy(episode = finalNumber) ?: EpisodeNfo(
+            val finalNfo = item.parsedNfo?.copy(episode = finalNumber, season = resolved.seasonNumber) ?: EpisodeNfo(
                 title = null, plot = null, rating = null, year = null, aired = null,
-                episode = finalNumber, season = seasonNfo.seasonNumber, runtime = null,
+                episode = finalNumber, season = resolved.seasonNumber, runtime = null,
             )
             val mediaKey = computeMediaKey(item.video.path)
             episodes.add(finalNfo to EpisodeFile(
@@ -662,7 +716,7 @@ class ScrapedLibraryScanner(
         }
         computeCpu { episodes.sortBy { it.first.episode ?: Int.MAX_VALUE } }
         return SeasonProcessResult.Success(
-            SeasonScanData(seasonNfo, bangumi, seasonDir.path, seasonPosterPath, episodes),
+            SeasonScanData(resolved, bangumi, seasonDir.path, seasonPosterPath, episodes),
         )
     }
 
@@ -718,17 +772,19 @@ class ScrapedLibraryScanner(
                     if (seenSeasonNumbers.add(result.data.nfo.seasonNumber)) {
                         seasonsData.add(result.data)
                     } else {
-                        recordError(
-                            "跳过重复季目录 ${probe.entry.path}: 季号 ${result.data.nfo.seasonNumber} 已由其他目录提供",
-                        )
+                        recordError("季号 ${result.data.nfo.seasonNumber} 存在多个来源，已保留原索引")
+                        return
                     }
                 }
-                SeasonProcessResult.Skipped -> continue
-                SeasonProcessResult.Failed -> return
+                SeasonProcessResult.Aborted, SeasonProcessResult.Failed -> return
             }
         }
-        val directVideos = entries.filter { !it.isDirectory && isVideoFile(it.name) }
-        if (directVideos.isNotEmpty() && seenSeasonNumbers.add(directSeasonNumber)) {
+        val directVideos = entries.filter(::isDirectEpisode)
+        if (directVideos.isNotEmpty()) {
+            if (!seenSeasonNumbers.add(directSeasonNumber)) {
+                recordError("季号 $directSeasonNumber 存在多个来源，已保留原索引")
+                return
+            }
             val episodes = buildAnchorEpisodes(directVideos, directSeasonNumber, onStop) ?: return
             seasonsData.add(
                 SeasonScanData(
@@ -804,13 +860,17 @@ class ScrapedLibraryScanner(
         return probes
     }
 
-    /** 单番剧刷新时恢复叶子视频目录的季号，避免“第2季/番剧名”刷新后回落成第1季。 */
-    private suspend fun resolveDirectSeasonNumber(showPath: String): Int? {
-        parseSeasonDirectoryMarker(pathLeafName(showPath))?.let { return it.inheritedSeasonNumber ?: 1 }
-        pathParentLeafName(showPath)?.let { parentName ->
-            parseSeasonDirectoryMarker(parentName)?.let { return it.inheritedSeasonNumber ?: 1 }
+    /** 自然季度没有继承季号，应继续看文件名。单番剧刷新缺少遍历上下文时再恢复父目录提示和原季号。 */
+    private suspend fun resolveDirectSeasonNumber(showPath: String, videos: List<MediaEntry>, refresh: Boolean): Int? {
+        seasonNumberHint(pathLeafName(showPath))?.let { return it }
+        if (refresh) pathParentLeafName(showPath)?.let(::seasonNumberHint)?.let { return it }
+        val fileSeasons = videos.mapNotNull { EpisodeNumberExtractor.extractSeason(it.name) }.distinct()
+        if (fileSeasons.size > 1) {
+            recordError("直属剧集季号不一致，已保留原索引")
+            return null
         }
-
+        fileSeasons.singleOrNull()?.let { return it }
+        if (!refresh) return 1
         val show = runCatchingPreservingCancellation { repo.getShowByPath(library.id, showPath) }
             .getOrElse {
                 recordError("读取番剧现有季号失败", it)
@@ -836,7 +896,7 @@ class ScrapedLibraryScanner(
         val episodes = mutableListOf<Pair<EpisodeNfo, EpisodeFile>>()
         val sortedVideos = videos.sortedBy { it.name.lowercase() }
         val assignedNumbers = assignStableEpisodeNumbers(
-            sortedVideos.map { EpisodeNumberExtractor.extractEpisode(it.name) },
+            sortedVideos.map { episodeNumberFromVideo(it.name) },
         )
         sortedVideos.forEachIndexed { index, video ->
             if (onStop()) return null
@@ -1113,15 +1173,27 @@ internal data class SeasonEntryIndex(
     fun firstFile(name: String): MediaEntry? = firstFileByLowerName[name.lowercase()]
 }
 
+/** 纯数字片名也有明确集号，不应被排到已读取 NFO 的最大集号之后。 */
+private fun episodeNumberFromVideo(name: String): Int? =
+    EpisodeNumberExtractor.extractEpisode(name)
+        ?: name.substringBeforeLast('.').takeIf { it.length in 1..3 && it.all(Char::isDigit) }?.toIntOrNull()
+
+private fun isDirectEpisode(entry: MediaEntry): Boolean {
+    if (entry.isDirectory || !isVideoFile(entry.name)) return false
+    val stem = entry.name.substringBeforeLast('.')
+    return !stem.equals("trailer", true) && !stem.endsWith("-trailer", true) && stem != "预告" && stem != "预告片"
+}
+
 /** 一次构建季度文件名索引；重复文件名保留目录返回顺序中的第一项。 */
-internal fun indexSeasonEntries(entries: List<MediaEntry>): SeasonEntryIndex {
+internal fun indexSeasonEntries(entries: List<MediaEntry>, direct: Boolean = false): SeasonEntryIndex {
     val firstFileByLowerName = LinkedHashMap<String, MediaEntry>()
     val videos = mutableListOf<Pair<String, MediaEntry>>()
     entries.forEach { entry ->
         if (!entry.isDirectory) {
             val lowerName = entry.name.lowercase()
             firstFileByLowerName.putIfAbsent(lowerName, entry)
-            if (isVideoFile(entry.name)) videos += lowerName to entry
+            val includeVideo = if (direct) isDirectEpisode(entry) else isVideoFile(entry.name)
+            if (includeVideo) videos += lowerName to entry
         }
     }
     videos.sortBy { it.first }

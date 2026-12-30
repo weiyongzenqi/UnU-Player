@@ -36,6 +36,7 @@ class MediaServerImageDownloaderTest {
                 request = MediaServerImageRequest(
                     url = "http://127.0.0.1:${server.address.port}/image",
                     headers = mapOf("X-Emby-Token" to "header-canary"),
+                    resourcePolicy = MediaServerResourcePolicy("http://127.0.0.1:${server.address.port}", "header-canary"),
                     cacheKey = "cache-key",
                 ),
                 destination = PlatformFile(destination.toString()),
@@ -53,10 +54,12 @@ class MediaServerImageDownloaderTest {
     }
 
     @Test
-    fun `图片下载拒绝重定向且不触达目标`() = runBlocking {
+    fun `图片跨源不传凭据且拒绝空响应`() = runBlocking {
         val targetHits = AtomicInteger()
+        val receivedToken = AtomicReference<String?>()
         val target = localServer { exchange ->
             targetHits.incrementAndGet()
+            receivedToken.set(exchange.requestHeaders.getFirst("X-Emby-Token"))
             exchange.sendResponseHeaders(204, -1)
             exchange.close()
         }
@@ -78,13 +81,15 @@ class MediaServerImageDownloaderTest {
                 request = MediaServerImageRequest(
                     url = "http://127.0.0.1:${source.address.port}/redirect",
                     headers = mapOf("X-Emby-Token" to "must-not-leak"),
+                    resourcePolicy = MediaServerResourcePolicy("http://127.0.0.1:${source.address.port}", "must-not-leak"),
                     cacheKey = "cache-key",
                 ),
                 destination = PlatformFile(destination.toString()),
             )
 
             assertFalse(downloaded)
-            assertEquals(0, targetHits.get())
+            assertEquals(1, targetHits.get())
+            assertEquals(null, receivedToken.get())
             assertFalse(Files.exists(destination))
         } finally {
             downloader.close()
@@ -112,6 +117,7 @@ class MediaServerImageDownloaderTest {
                 request = MediaServerImageRequest(
                     url = "http://127.0.0.1:${server.address.port}/image",
                     headers = emptyMap(),
+                    resourcePolicy = MediaServerResourcePolicy("http://127.0.0.1:${server.address.port}", ""),
                     cacheKey = "cache-key",
                 ),
                 destination = PlatformFile(destination.toString()),

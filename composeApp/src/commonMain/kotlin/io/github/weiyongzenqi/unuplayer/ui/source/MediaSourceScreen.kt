@@ -17,7 +17,21 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.LiveTv
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material3.Surface
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +52,7 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -225,6 +240,24 @@ fun MediaSourceScreen(
         )
     }
 
+    val addChoices = buildList {
+        add(SourceChoice("本地目录", "选择设备上的视频文件夹", Icons.Outlined.Folder) { localPicker.pick() })
+        add(SourceChoice("WebDAV 连接", "通过服务器地址访问网盘", Icons.Outlined.Cloud) { showAddWebDav = true })
+        if (smbRepo != null && mediaSourceFactory != null) {
+            add(SourceChoice("SMB 连接", "访问电脑或 NAS 的共享目录", Icons.Outlined.Dns) { showAddSmb = true })
+        }
+        if (MediaServerVendor.JELLYFIN in enabledMediaServerVendors) {
+            add(SourceChoice("Jellyfin", "浏览 Jellyfin 媒体库", Icons.Outlined.VideoLibrary, server = true) {
+                addMediaServerVendor = MediaServerVendor.JELLYFIN
+            })
+        }
+        if (MediaServerVendor.EMBY in enabledMediaServerVendors) {
+            add(SourceChoice("Emby", "浏览 Emby 媒体库", Icons.Outlined.LiveTv, server = true) {
+                addMediaServerVendor = MediaServerVendor.EMBY
+            })
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -250,12 +283,17 @@ fun MediaSourceScreen(
                     onRetry = { reloadGeneration++ },
                     modifier = Modifier.fillMaxSize(),
                 )
-                items.isEmpty() -> EmptyState(
-                    onAdd = { showAddKindDialog = true },
+                items.isEmpty() -> SourceChoices(
+                    choices = addChoices,
+                    onPick = { it.pick() },
                     enabled = !sourceMutationInProgress,
                     modifier = Modifier.fillMaxSize(),
                 )
-                else -> LazyColumn(Modifier.fillMaxSize()) {
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     items(items) { item ->
                         SourceRow(
                             item = item,
@@ -303,7 +341,6 @@ fun MediaSourceScreen(
                                 }
                             },
                         )
-                        HorizontalDivider()
                     }
                 }
             }
@@ -311,21 +348,28 @@ fun MediaSourceScreen(
     }
 
     if (showAddKindDialog) {
-        AddSourceKindDialog(
-            onPickWebDav = { showAddKindDialog = false; showAddWebDav = true },
-            onPickSmb = if (smbRepo != null && mediaSourceFactory != null) {
-                { showAddKindDialog = false; showAddSmb = true }
-            } else null,
-            onPickLocal = { showAddKindDialog = false; localPicker.pick() },
-            onPickJellyfin = if (MediaServerVendor.JELLYFIN !in enabledMediaServerVendors) null else ({
-                showAddKindDialog = false
-                addMediaServerVendor = MediaServerVendor.JELLYFIN
-            }),
-            onPickEmby = if (MediaServerVendor.EMBY !in enabledMediaServerVendors) null else ({
-                showAddKindDialog = false
-                addMediaServerVendor = MediaServerVendor.EMBY
-            }),
-            onDismiss = { showAddKindDialog = false },
+        AlertDialog(
+            onDismissRequest = { showAddKindDialog = false },
+            title = { Text("添加影视源") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for (choice in addChoices) {
+                        TextButton(
+                            onClick = {
+                                showAddKindDialog = false
+                                choice.pick()
+                            },
+                            enabled = !sourceMutationInProgress,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(choice.icon, contentDescription = null)
+                            Text(choice.name, modifier = Modifier.weight(1f).padding(start = 12.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showAddKindDialog = false }) { Text("取消") } },
         )
     }
     if (showAddWebDav) {
@@ -539,15 +583,13 @@ private fun SourceRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
             .clickable(enabled = enabled && !item.credentialUnavailable, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            if (item.kind == MediaSourceKind.LOCAL) Icons.Filled.Folder else Icons.Filled.Movie,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-        )
+        SourceGlyph(if (item.kind == MediaSourceKind.LOCAL) Icons.Filled.Folder else Icons.Filled.Movie)
         Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
             Text(
                 item.name,
@@ -581,18 +623,80 @@ private fun SourceRow(
     }
 }
 
+private data class SourceChoice(
+    val name: String,
+    val detail: String,
+    val icon: ImageVector,
+    val server: Boolean = false,
+    val pick: () -> Unit,
+)
+
+/** 首次添加直接选来源。与已有列表右上方的菜单共用入口和平台能力判断。 */
 @Composable
-private fun EmptyState(onAdd: () -> Unit, enabled: Boolean, modifier: Modifier = Modifier) {
+private fun SourceChoices(
+    choices: List<SourceChoice>,
+    enabled: Boolean,
+    onPick: (SourceChoice) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        modifier = modifier.verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("暂无影视源", style = MaterialTheme.typography.titleMedium)
-        Button(onClick = onAdd, enabled = enabled, modifier = Modifier.padding(top = 16.dp)) {
-            Icon(Icons.Filled.Add, contentDescription = null)
-            Text("添加源", modifier = Modifier.padding(start = 4.dp))
+        Text(
+            "添加视频所在的位置",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        for (group in choices.groupBy { it.server }.values) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Column {
+                    group.forEachIndexed { index, choice ->
+                        if (index > 0) HorizontalDivider(
+                            modifier = Modifier.padding(start = 68.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable(enabled = enabled, role = Role.Button) { onPick(choice) }
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            SourceGlyph(choice.icon)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(choice.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    choice.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null,
+                                modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun SourceGlyph(icon: ImageVector) {
+    Box(
+        modifier = Modifier.size(40.dp)
+            .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(13.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
     }
 }
 
@@ -606,47 +710,4 @@ private fun SourceLoadError(message: String, onRetry: () -> Unit, modifier: Modi
         Text(message, color = MaterialTheme.colorScheme.error)
         TextButton(onClick = onRetry, modifier = Modifier.padding(top = 8.dp)) { Text("重试") }
     }
-}
-
-/** 添加源类型选择对话框。 */
-@Composable
-private fun AddSourceKindDialog(
-    onPickWebDav: () -> Unit,
-    onPickSmb: (() -> Unit)?,
-    onPickLocal: () -> Unit,
-    onPickJellyfin: (() -> Unit)?,
-    onPickEmby: (() -> Unit)?,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("添加影视源") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton(onClick = onPickWebDav, modifier = Modifier.fillMaxWidth()) {
-                    Text("WebDAV 连接")
-                }
-                if (onPickSmb != null) {
-                    TextButton(onClick = onPickSmb, modifier = Modifier.fillMaxWidth()) {
-                        Text("SMB 连接")
-                    }
-                }
-                TextButton(onClick = onPickLocal, modifier = Modifier.fillMaxWidth()) {
-                    Text("本地目录")
-                }
-                if (onPickJellyfin != null) {
-                    TextButton(onClick = onPickJellyfin, modifier = Modifier.fillMaxWidth()) {
-                        Text("Jellyfin")
-                    }
-                }
-                if (onPickEmby != null) {
-                    TextButton(onClick = onPickEmby, modifier = Modifier.fillMaxWidth()) {
-                        Text("Emby")
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
 }

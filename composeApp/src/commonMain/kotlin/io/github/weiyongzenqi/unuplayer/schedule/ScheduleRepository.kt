@@ -5,11 +5,14 @@ import io.github.weiyongzenqi.unuplayer.bangumi.BangumiScrapeApi
 import io.github.weiyongzenqi.unuplayer.bangumi.BangumiScrapeSubject
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DandanplayApi
+import io.github.weiyongzenqi.unuplayer.library.LibraryShowTitle
 import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -18,7 +21,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 interface ScheduleRepository {
-    suspend fun load(forceRefresh: Boolean = false): ScheduleSnapshot
+    /** 可选预览在调用方协程中交付，仅包含日历和观看标记，不进入完整快照缓存。 */
+    suspend fun load(forceRefresh: Boolean = false, onPreview: ((ScheduleSnapshot) -> Unit)? = null): ScheduleSnapshot
 
     /** 历史季度条目(网关 /sn 聚合); quarterMonth 必须是季度起始月 1/4/7/10。 */
     suspend fun loadSeason(year: Int, quarterMonth: Int, forceRefresh: Boolean = false): ScheduleSeasonSnapshot
@@ -36,7 +40,8 @@ class ScheduleRepositoryImpl(
     private val bangumiEpisodes: BangumiScrapeApi,
     private val nowMillis: () -> Long = ::platformTimeMillis,
 ) : ScheduleRepository {
-    private val mutex = Mutex()
+    private val weekMutex = Mutex()
+    private val watchMutex = Mutex()
     // resolveAnime 串行(共享 bangumiDataCache, 避免同一季度数据被并发重复请求); 搜索不持锁, 不互相阻塞。
     private val onlineMutex = Mutex()
     // 历史季度独立互斥与缓存: /sn 冷缓存首击可达十几秒, 不得阻塞周表刷新与详情解析。
@@ -48,7 +53,7 @@ class ScheduleRepositoryImpl(
     // 标题兜底候选缓存: 键=各库 (id, lastScannedAt), 库重扫后自动失效, 避免每次详情点选全库重扫。
     private val titlesMutex = Mutex()
     private var titlesCacheKey: List<Pair<Long, Long?>>? = null
-    private var titlesCache: List<NormalizedLibraryTitle> = emptyList()
+    private var titlesCache = ScheduleTitleIndex(emptyList())
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -57,17 +62,23 @@ class ScheduleRepositoryImpl(
         explicitNulls = false
     }
 
-    override suspend fun load(forceRefresh: Boolean): ScheduleSnapshot = mutex.withLock {
+    override suspend fun load(
+        forceRefresh: Boolean,
+        onPreview: ((ScheduleSnapshot) -> Unit)?,
+    ): ScheduleSnapshot = weekMutex.withLock {
         val now = nowMillis()
         val cached = memorySnapshot
-        val watches = scrapedRepository.listScheduleWatches()
+        val watches = watchMutex.withLock { scrapedRepository.listScheduleWatches() }
         if (!forceRefresh && cached != null && now - cached.refreshedAt < MEMORY_TTL_MS) {
-            return@withLock cached.withScheduleWatchStatuses(watches).also { memorySnapshot = it }
+            return@withLock withContext(Dispatchers.Default) { cached.withScheduleWatchStatuses(watches) }
         }
         val today = currentScheduleLocalDateTime()
-        val (calendarBody, shinResult, dataResult) = coroutineScope {
-            val calendar = async { bangumiGateway.calendar() }
-            val shin = async {
+        val (calendar, shinResult, dataResult) = coroutineScope {
+            // 两个网关请求共用限流队列，先发主日历。
+            val weekly = async(Dispatchers.Default) {
+                parseWeeklyCalendar(bangumiGateway.calendar(), now)
+            }
+            val shin = async(Dispatchers.Default) {
                 try {
                     OptionalScheduleSource(dandanplayApi.shin().allItems())
                 } catch (cancelled: CancellationException) {
@@ -76,7 +87,7 @@ class ScheduleRepositoryImpl(
                     OptionalScheduleSource(emptyList(), "弹弹play新番 ID 暂不可用")
                 }
             }
-            val seasonData = async {
+            val seasonData = async(Dispatchers.Default) {
                 try {
                     OptionalScheduleSource(
                         json.decodeFromString<List<BangumiDataItemDto>>(
@@ -89,7 +100,13 @@ class ScheduleRepositoryImpl(
                     OptionalScheduleSource(emptyList(), "精确放送时刻暂不可用")
                 }
             }
-            Triple(calendar.await(), shin.await(), seasonData.await())
+            val base = weekly.await()
+            if (onPreview != null && (!shin.isCompleted || !seasonData.isCompleted)) {
+                val preview = withContext(Dispatchers.Default) { base.withScheduleWatchStatuses(watches) }
+                currentCoroutineContext().ensureActive()
+                onPreview(preview)
+            }
+            Triple(base, shin.await(), seasonData.await())
         }
         val warnings = listOfNotNull(shinResult.warning, dataResult.warning)
         val shinItems = shinResult.value
@@ -97,74 +114,82 @@ class ScheduleRepositoryImpl(
 
         // 解析与大数组映射放 Default: 周表条目数百条、季度数据可达数 MB, 这几段没有任何挂起点,
         // 直接跑在 UI 协程里会卡住主线程(时间表首屏掉帧/无响应)。
-        val preliminaries = withContext(Dispatchers.Default) {
-            val calendar = json.decodeFromString<List<BangumiCalendarDayDto>>(calendarBody)
+        val complete = withContext(Dispatchers.Default) {
             val shinBySubject = shinItems.asSequence()
                 .filter { it.isOnAir && !it.isRestricted }
                 .mapNotNull { item -> item.bangumiId?.toLongOrNull()?.takeIf { it > 0L }?.let { it to item } }
                 .toMap()
             val dataBySubject = dataItems.mapNotNull { item -> item.toMetadata() }.associateBy { it.subjectId }
-            val watchesBySubject = watches.associateBy { it.subjectId }
-
-            calendar.flatMap { day ->
-                day.items.mapNotNull { item ->
-                    if (item.id <= 0L) return@mapNotNull null
-                    val metadata = dataBySubject[item.id]
-                    val localBroadcast = metadata?.broadcast?.let(::parseBroadcastLocal)
-                    val watch = watchesBySubject[item.id]
-                    ScheduleEntry(
-                        subjectId = item.id,
-                        title = item.nameCn.takeIf { it.isNotBlank() } ?: item.name,
-                        originalTitle = item.name.takeIf { it.isNotBlank() && it != item.nameCn },
-                        weekday = localBroadcast?.weekday ?: item.airWeekday.takeIf { it in 1..7 }
-                            ?: day.weekday.id.coerceIn(1, 7),
-                        broadcastTime = localBroadcast?.shortTime,
-                        airDate = item.airDate,
-                        posterUrl = item.images?.large?.takeIf { it.isNotBlank() }
-                            ?: item.images?.common?.takeIf { it.isNotBlank() },
-                        rating = item.rating?.score?.takeIf { it > 0.0 },
-                        rank = item.rank?.takeIf { it > 0 },
-                        watchingCount = item.collection?.doing?.takeIf { it > 0 },
-                        animeId = shinBySubject[item.id]?.animeId?.takeIf { it > 0L },
-                        tmdbId = metadata?.tmdbId,
-                        libraryMatch = null,
-                        watched = watch != null && watch.status != ScheduleStatus.NONE,
-                        status = watch?.status ?: ScheduleStatus.NONE,
-                    )
-                }
-            }.distinctBy { it.subjectId }
-        }
-
-        val matches = scrapedRepository.findScheduleLibraryMatches(
-            subjectIds = preliminaries.mapTo(linkedSetOf()) { it.subjectId },
-            tmdbIds = preliminaries.mapNotNullTo(linkedSetOf()) { it.tmdbId },
-            animeIds = preliminaries.mapNotNullTo(linkedSetOf()) { it.animeId },
-        )
-        val titles = normalizedLibraryTitles()
-
-        val entries = preliminaries.map { entry ->
-            val match = selectPreferredScheduleMatch(entry, matches) ?: titleHint(entry, titles)
-            entry.copy(
-                libraryMatch = match,
-                tmdbId = match?.takeIf { it.confirmed }?.tmdbId?.takeIf { it > 0L } ?: entry.tmdbId,
-                // 时间表状态是用户的观看计划，与是否已经入库相互独立；入库番剧也应保留想看/再看/丢弃。
-                watched = entry.status != ScheduleStatus.NONE,
+            val preliminaries = calendar.entries.map { entry ->
+                val metadata = dataBySubject[entry.subjectId]
+                val localBroadcast = metadata?.broadcast?.let(::parseBroadcastLocal)
+                entry.copy(
+                    weekday = localBroadcast?.weekday ?: entry.weekday,
+                    broadcastTime = localBroadcast?.shortTime,
+                    animeId = shinBySubject[entry.subjectId]?.animeId?.takeIf { it > 0L },
+                    tmdbId = metadata?.tmdbId,
+                    isWeeklyPreview = false,
+                )
+            }
+            val matches = scrapedRepository.findScheduleLibraryMatches(
+                subjectIds = preliminaries.mapTo(linkedSetOf()) { it.subjectId },
+                tmdbIds = preliminaries.mapNotNullTo(linkedSetOf()) { it.tmdbId },
+                animeIds = preliminaries.mapNotNullTo(linkedSetOf()) { it.animeId },
             )
+            val titles = normalizedLibraryTitles()
+            val entries = preliminaries.map { entry ->
+                ensureActive()
+                val match = selectPreferredScheduleMatch(entry, matches) ?: titles.hint(entry)
+                entry.copy(
+                    libraryMatch = match,
+                    tmdbId = match?.takeIf { it.confirmed }?.tmdbId?.takeIf { it > 0L } ?: entry.tmdbId,
+                )
+            }
+            calendar.copy(entries = entries.sortedWith(weeklyOrder), partialWarnings = warnings.distinct())
         }
-        ScheduleSnapshot(
-            entries = entries.sortedWith(
-                compareBy<ScheduleEntry> { it.weekday }
-                    .thenByDescending { it.watchingCount ?: 0 }
-                    .thenBy { it.title },
-            ),
-            refreshedAt = now,
-            partialWarnings = warnings.distinct(),
-        ).also { memorySnapshot = it }
+        // 标记可能在补全期间改变。缓存仅保存节目数据，交付前始终合并最新持久化状态。
+        val result = withContext(Dispatchers.Default) {
+            watchMutex.withLock { complete.withScheduleWatchStatuses(scrapedRepository.listScheduleWatches()) }
+        }
+        memorySnapshot = complete
+        result
     }
 
-    override suspend fun setWatched(entry: ScheduleEntry, watched: Boolean) = mutex.withLock {
-        setStatusLocked(entry, if (watched) ScheduleStatus.WANT else ScheduleStatus.NONE)
+    private val weeklyOrder = compareBy<ScheduleEntry> { it.weekday }
+        .thenByDescending { it.watchingCount ?: 0 }
+        .thenBy { it.title }
+
+    private fun parseWeeklyCalendar(body: String, refreshedAt: Long): ScheduleSnapshot {
+        val days = json.decodeFromString<List<BangumiCalendarDayDto>>(body)
+        val entries = days.flatMap { day ->
+            day.items.mapNotNull { item ->
+                if (item.id <= 0L) return@mapNotNull null
+                ScheduleEntry(
+                    subjectId = item.id,
+                    title = item.nameCn.takeIf { it.isNotBlank() } ?: item.name,
+                    originalTitle = item.name.takeIf { it.isNotBlank() && it != item.nameCn },
+                    weekday = item.airWeekday?.takeIf { it in 1..7 } ?: day.weekday.id.coerceIn(1, 7),
+                    broadcastTime = null,
+                    airDate = item.airDate,
+                    posterUrl = item.images?.large?.takeIf { it.isNotBlank() }
+                        ?: item.images?.common?.takeIf { it.isNotBlank() },
+                    rating = item.rating?.score?.takeIf { it > 0.0 },
+                    rank = item.rank?.takeIf { it > 0 },
+                    watchingCount = item.collection?.doing?.takeIf { it > 0 },
+                    animeId = null,
+                    tmdbId = null,
+                    libraryMatch = null,
+                    watched = false,
+                    status = ScheduleStatus.NONE,
+                    isWeeklyPreview = true,
+                )
+            }
+        }.distinctBy { it.subjectId }
+        return ScheduleSnapshot(entries.sortedWith(weeklyOrder), refreshedAt)
     }
+
+    override suspend fun setWatched(entry: ScheduleEntry, watched: Boolean) =
+        setStatus(entry, if (watched) ScheduleStatus.WANT else ScheduleStatus.NONE)
 
     override suspend fun loadSeason(year: Int, quarterMonth: Int, forceRefresh: Boolean): ScheduleSeasonSnapshot = seasonMutex.withLock {
         require(year in 2000..2100 && quarterMonth in QUARTER_START_MONTHS) { "非法季度年月" }
@@ -174,11 +199,10 @@ class ScheduleRepositoryImpl(
             ?.takeIf { !forceRefresh && now - it.refreshedAt < MEMORY_TTL_MS }
             ?.let { return@withLock it }
         val watches = scrapedRepository.listScheduleWatches()
-        val body = bangumiGateway.seasonSubjects(year, quarterMonth)
         // 季度聚合响应可达数 MB，解析同样不能占用主线程（见 load 的同款说明）。
         val season = withContext(Dispatchers.Default) {
             parseSeasonSubjects(
-                body = body,
+                body = bangumiGateway.seasonSubjects(year, quarterMonth),
                 watches = watches,
                 year = year,
                 quarterMonth = quarterMonth,
@@ -195,7 +219,7 @@ class ScheduleRepositoryImpl(
         val entries = withContext(Dispatchers.Default) {
             season.entries.map { entry ->
                 entry.copy(
-                    libraryMatch = selectPreferredScheduleMatch(entry, matches) ?: titleHint(entry, titles),
+                    libraryMatch = selectPreferredScheduleMatch(entry, matches) ?: titles.hint(entry),
                 )
             }.sortedWith(
                 compareBy<ScheduleEntry> { it.weekday }
@@ -237,32 +261,18 @@ class ScheduleRepositoryImpl(
             tmdbIds = setOfNotNull(metadata?.tmdbId),
             animeIds = emptySet(),
         )
-        val match = selectPreferredScheduleMatch(preliminary, matches) ?: titleHint(preliminary, normalizedLibraryTitles())
+        val match = selectPreferredScheduleMatch(preliminary, matches) ?: normalizedLibraryTitles().hint(preliminary)
         preliminary.copy(
             libraryMatch = match,
             tmdbId = match?.takeIf { it.confirmed }?.tmdbId?.takeIf { it > 0L } ?: preliminary.tmdbId,
         )
     }
 
-    override suspend fun setStatus(entry: ScheduleEntry, status: ScheduleStatus) = mutex.withLock {
-        setStatusLocked(entry, status)
-    }
-
-    private suspend fun setStatusLocked(entry: ScheduleEntry, status: ScheduleStatus) {
-        val watch = entry.toScheduleWatchOrNull(nowMillis(), status)
-        if (watch == null || status == ScheduleStatus.NONE) scrapedRepository.deleteScheduleWatch(entry.subjectId)
+    override suspend fun setStatus(entry: ScheduleEntry, status: ScheduleStatus) = watchMutex.withLock {
+        // 预览拒绝写入，不能把缺少可写元数据当成用户取消标记。
+        val watch = requireNotNull(entry.toScheduleWatchOrNull(nowMillis(), status)) { "周表预览期间暂不可修改标记" }
+        if (status == ScheduleStatus.NONE) scrapedRepository.deleteScheduleWatch(entry.subjectId)
         else scrapedRepository.upsertScheduleWatch(watch)
-        memorySnapshot = memorySnapshot?.let { snapshot ->
-            snapshot.copy(
-                entries = snapshot.entries.map { current ->
-                    if (current.subjectId != entry.subjectId) current
-                    else current.copy(
-                        watched = status != ScheduleStatus.NONE,
-                        status = status,
-                    )
-                },
-            )
-        }
     }
 
     private suspend fun loadBangumiDataMetadata(subject: BangumiScrapeSubject): BangumiDataMetadata? {
@@ -272,15 +282,17 @@ class ScheduleRepositoryImpl(
         val quarterMonth = quarterStartMonth(month)
         val cacheKey = year to quarterMonth
         val items = bangumiDataCache[cacheKey] ?: try {
-            json.decodeFromString<List<BangumiDataItemDto>>(
-                bangumiGateway.bangumiData(year, quarterMonth),
-            ).also { bangumiDataCache[cacheKey] = it }
+            withContext(Dispatchers.Default) {
+                json.decodeFromString<List<BangumiDataItemDto>>(bangumiGateway.bangumiData(year, quarterMonth))
+            }.also { bangumiDataCache[cacheKey] = it }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
             return null
         }
-        return items.asSequence().mapNotNull { it.toMetadata() }.firstOrNull { it.subjectId == subject.subjectId }
+        return withContext(Dispatchers.Default) {
+            items.asSequence().mapNotNull { it.toMetadata() }.firstOrNull { it.subjectId == subject.subjectId }
+        }
     }
 
     private fun BangumiScrapeSubject.toScheduleEntry(
@@ -314,7 +326,7 @@ class ScheduleRepositoryImpl(
      * 标题兜底候选(全库可见番剧标题), 带缓存。
      * 键=各库 (id, lastScannedAt): 库重扫后自动失效; 拉取失败保留旧缓存, 避免瞬时故障污染空标题。
      */
-    private suspend fun normalizedLibraryTitles(): List<NormalizedLibraryTitle> = titlesMutex.withLock {
+    private suspend fun normalizedLibraryTitles(): ScheduleTitleIndex = titlesMutex.withLock {
         val key = try {
             scrapedRepository.listLibraries().map { it.id to it.lastScannedAt }
         } catch (cancelled: CancellationException) {
@@ -324,13 +336,8 @@ class ScheduleRepositoryImpl(
         }
         if (titlesCacheKey == key) return@withLock titlesCache
         val fresh = try {
-            scrapedRepository.listVisibleShowTitles().map { show ->
-                NormalizedLibraryTitle(
-                    normalized = normalizeScheduleTitle(show.title),
-                    showId = show.showId,
-                    libraryId = show.libraryId,
-                    title = show.title,
-                )
+            withContext(Dispatchers.Default) {
+                ScheduleTitleIndex(scrapedRepository.listVisibleShowTitles())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -342,12 +349,24 @@ class ScheduleRepositoryImpl(
         fresh
     }
 
-    private fun titleHint(entry: ScheduleEntry, titles: List<NormalizedLibraryTitle>): ScheduleLibraryMatch? {
-        val candidates = setOfNotNull(entry.title, entry.originalTitle).map(::normalizeScheduleTitle).filter { it.length >= 4 }
-        if (candidates.isEmpty()) return null
-        val matches = titles.filter { local -> candidates.any { candidate -> candidate == local.normalized } }
-        if (matches.size != 1) return null
-        val match = matches.single()
+    private companion object {
+        const val MEMORY_TTL_MS = 60L * 60L * 1_000L
+    }
+}
+
+/** 重名键保留为空以区别“无匹配”，防止另一语言的唯一命中掩盖歧义。 */
+internal class ScheduleTitleIndex(shows: List<LibraryShowTitle>) {
+    private val titles = buildMap<String, LibraryShowTitle?> {
+        for (show in shows) {
+            val key = normalizeScheduleTitle(show.title)
+            if (key.length >= 4) put(key, if (containsKey(key)) null else show)
+        }
+    }
+
+    fun hint(entry: ScheduleEntry): ScheduleLibraryMatch? {
+        val keys = listOfNotNull(entry.title, entry.originalTitle).map(::normalizeScheduleTitle).distinct()
+        val key = keys.singleOrNull { it in titles } ?: return null
+        val match = titles[key] ?: return null
         return ScheduleLibraryMatch(
             subjectId = entry.subjectId,
             animeId = entry.animeId,
@@ -358,20 +377,9 @@ class ScheduleRepositoryImpl(
             source = ScheduleLibraryMatchSource.TITLE_HINT,
         )
     }
-
-    private data class NormalizedLibraryTitle(
-        val normalized: String,
-        val showId: Long,
-        val libraryId: Long,
-        val title: String,
-    )
-
-    private companion object {
-        const val MEMORY_TTL_MS = 60L * 60L * 1_000L
-    }
 }
 
-private fun ScheduleSnapshot.withScheduleWatchStatuses(watches: List<ScheduleWatch>): ScheduleSnapshot {
+internal fun ScheduleSnapshot.withScheduleWatchStatuses(watches: List<ScheduleWatch>): ScheduleSnapshot {
     val watchesBySubject = watches.associateBy { it.subjectId }
     return copy(
         entries = entries.map { entry ->
@@ -418,6 +426,7 @@ internal fun digitSubjectIdCandidate(keyword: String): Long? =
     keyword.takeIf { it.length in 1..9 && it.all(Char::isDigit) }?.toLongOrNull()?.takeIf { it > 0L }
 
 internal fun ScheduleEntry.toScheduleWatchOrNull(watchedAt: Long, status: ScheduleStatus = this.status): ScheduleWatch? {
+    if (isWeeklyPreview) return null
     return ScheduleWatch(
         subjectId = subjectId,
         title = title,

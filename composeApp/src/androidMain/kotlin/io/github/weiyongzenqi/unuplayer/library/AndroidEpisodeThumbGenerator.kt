@@ -12,7 +12,6 @@ import io.github.weiyongzenqi.unuplayer.core.media.MediaSource
 import io.github.weiyongzenqi.unuplayer.core.player.LibMpvAndroid
 import io.github.weiyongzenqi.unuplayer.core.player.LibMpvAndroidLoader
 import io.github.weiyongzenqi.unuplayer.core.player.MPV_RENDER_UPDATE_FRAME
-import io.github.weiyongzenqi.unuplayer.core.player.HttpRedirectPolicy
 import io.github.weiyongzenqi.unuplayer.core.player.MpvEventEndFile
 import io.github.weiyongzenqi.unuplayer.core.player.MpvEventId
 import io.github.weiyongzenqi.unuplayer.core.player.MpvRenderParamType
@@ -143,7 +142,7 @@ class AndroidEpisodeThumbGenerator(
             opt("demuxer-max-bytes", "16MiB")   // 集照只需一帧, 减小预读缓存(原 64MiB 偏多)
             opt("demuxer-seekable-cache", "yes")
             opt("cache-secs", "2")              // 减小预读秒数(原 10s, seek 后渲染一帧即停)
-            val httpOptions = buildMpvHttpOptions(headers, HttpRedirectPolicy.DENY)
+            val httpOptions = buildMpvHttpOptions(headers, playable.redirectPolicy)
             httpOptions.headerFields?.let { opt("http-header-fields", it) }
             httpOptions.streamLavfOptions?.let { opt("stream-lavf-o", it) }
             when (tlsPolicy) {

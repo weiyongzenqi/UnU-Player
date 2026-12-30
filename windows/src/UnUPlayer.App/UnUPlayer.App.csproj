@@ -1,0 +1,104 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>UnUPlayer.App</RootNamespace>
+    <AssemblyName>UnU-Player</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- 应用版本元数据与 Windows 版版本源 windows/version.json 保持一致。 -->
+    <WindowsVersionFile>$(MSBuildThisFileDirectory)../../version.json</WindowsVersionFile>
+    <WindowsVersionJson Condition="Exists('$(WindowsVersionFile)')">$([System.IO.File]::ReadAllText('$(WindowsVersionFile)'))</WindowsVersionJson>
+    <WindowsVersionMatch>$([System.Text.RegularExpressions.Regex]::Match('$(WindowsVersionJson)', '"version"\s*:\s*"([^"]+)"').Groups[1].Value)</WindowsVersionMatch>
+    <WindowsVersionValid>$([System.Text.RegularExpressions.Regex]::IsMatch('$(WindowsVersionMatch)', '^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$'))</WindowsVersionValid>
+    <Version Condition="'$(WindowsVersionValid)' == 'True'">$(WindowsVersionMatch)</Version>
+    <Version Condition="'$(Version)' == ''">0.0.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+  <Target Name="ValidateWindowsVersion" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(WindowsVersionFile)')" Text="缺少 Windows 版本文件: $(WindowsVersionFile)" />
+    <Error Condition="Exists('$(WindowsVersionFile)') And '$(WindowsVersionValid)' != 'True'" Text="Windows 版本文件格式无效（需要 version 字段且为合法的 x.y.z 版本）: $(WindowsVersionFile)" />
+  </Target>
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../..'))</RepoRoot>
+    <MpvRoot>$(RepoRoot)/tools/mpv-winbuild</MpvRoot>
+    <VulkanRoot>$(RepoRoot)/tools/vulkan</VulkanRoot>
+    <MpvArch Condition="'$(Platform)' == 'x64'">x64</MpvArch>
+    <MpvArch Condition="'$(Platform)' == 'ARM64'">arm64</MpvArch>
+    <MpvArch Condition="'$(MpvArch)' == ''">x64</MpvArch>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Update="Assets\AppIcon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Update="Assets\AppIcon.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(MpvRoot)/$(MpvArch)/libmpv-2.dll" Link="libmpv-2.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(VulkanRoot)/$(MpvArch)/vulkan-1.dll" Link="vulkan-1.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(VulkanRoot)/$(MpvArch)/vulkan-1.dll')" />
+    <Content Include="$(VulkanRoot)/$(MpvArch)/VulkanRT-License.txt" Link="licenses/VulkanRT-License.txt" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(VulkanRoot)/$(MpvArch)/VulkanRT-License.txt')" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets/MpvShaderCache/shader_*" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+    <!-- 按组件发布 WinUI 及其传递依赖，避免把未使用的 AI、ML、Search、Widgets 打进自包含包。 -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.9.0" />
+    <PackageReference Include="Vortice.Direct2D1" Version="3.9.0" />
+  </ItemGroup>
+  <Target Name="CheckCompactPublishDirectory" BeforeTargets="PrepareForPublish"
+          Condition="'$(CompactWindowsPackage)' != 'true' and (Exists('$(PublishDir)compact-host') or Exists('$(PublishDir)app\UnU-Player.dll'))">
+    <Error Text="发布目录已包含紧凑布局的入口，请使用空目录发布普通版本。" />
+  </Target>
+  <!-- 额外生成单进程原生入口。AppLocal 相对于托管入口查找 CoreCLR，不探测系统 SDK。 -->
+  <Target Name="CreateCompactAppHost" AfterTargets="Publish" Condition="'$(CompactWindowsPackage)' == 'true'"
+          DependsOnTargets="GetNewAppManifestValues;AddMicrosoftWindowsAppSDKPayloadFilesFromComponents">
+    <Error Condition="('$(RuntimeIdentifier)' != 'win-x64' and '$(RuntimeIdentifier)' != 'win-arm64') or '$(SelfContained)' != 'true' or '$(PublishAot)' == 'true' or '$(PublishSingleFile)' == 'true'"
+           Text="紧凑目录仅支持 Windows x64/ARM64 自包含 CoreCLR 多文件发布。" />
+    <MakeDir Directories="$(PublishDir)compact-host" />
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(PublishDir)compact-host\$(AssemblyName).exe"
+                   AppBinaryName="app\$(AssemblyName)$(TargetExt)"
+                   IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')"
+                   WindowsGraphicalUserInterface="true"
+                   DotNetSearchLocations="AppLocal" />
+    <!-- 使用 WinUI 自身的清单生成器，将激活类和依赖指向 SDK 初始化的应用基目录。 -->
+    <GenerateAppManifestFromAppxFragments RedirectDlls="true"
+        FrameworkDlls="@(MicrosoftWindowsAppSDKDllFiles)"
+        AppxFragments="@(MicrosoftWindowsAppSDKAppxFragmentFiles)"
+        OutAppManifest="$(IntermediateOutputPath)Manifests\compact.manifest" />
+    <Exec Command="&quot;$(ManifestTool)&quot; -nologo -manifest &quot;$(IntermediateOutputPath)Manifests\compact.manifest&quot; &quot;$(UserApplicationManifest)&quot; &quot;-outputresource:$(PublishDir)compact-host\$(AssemblyName).exe;#1&quot;" />
+  </Target>
+  <!-- 发布完成后把平铺输出整理为「根目录入口 + app/ 依赖 + licenses/ 许可」。 -->
+  <Target Name="ArrangeCompactPublishLayout" AfterTargets="CreateCompactAppHost" Condition="'$(CompactWindowsPackage)' == 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RepoRoot)/scripts/windows/arrange-compact-publish.ps1&quot; -PublishDir &quot;$([System.IO.Path]::Combine('$(PublishDir)', '.'))&quot;" />
+  </Target>
+  <!-- 播放器隐藏光标的透明光标资源需在 apphost 生成后写入入口 exe。 -->
+  <PropertyGroup>
+    <BlankCursorScript>$(RepoRoot)/scripts/windows/embed-blank-cursor.ps1</BlankCursorScript>
+    <BlankCursorFile>$(MSBuildProjectDirectory)/Resources/BlankCursor.cur</BlankCursorFile>
+  </PropertyGroup>
+  <Target Name="EmbedBlankCursorOnBuild" AfterTargets="Build"
+          Condition="Exists('$(TargetDir)$(AssemblyName).exe')">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(BlankCursorScript)&quot; -Exe &quot;$(TargetDir)$(AssemblyName).exe&quot; -Cursor &quot;$(BlankCursorFile)&quot;" />
+  </Target>
+  <Target Name="EmbedBlankCursorOnCompactPublish" AfterTargets="ArrangeCompactPublishLayout"
+          Condition="'$(CompactWindowsPackage)' == 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(BlankCursorScript)&quot; -Exe &quot;$(PublishDir)UnU-Player.exe&quot; -Cursor &quot;$(BlankCursorFile)&quot;" />
+  </Target>
+  <Target Name="EmbedBlankCursorOnPublish" AfterTargets="Publish"
+          Condition="'$(CompactWindowsPackage)' != 'true' and Exists('$(PublishDir)$(AssemblyName).exe')">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(BlankCursorScript)&quot; -Exe &quot;$(PublishDir)$(AssemblyName).exe&quot; -Cursor &quot;$(BlankCursorFile)&quot;" />
+  </Target>
+</Project>

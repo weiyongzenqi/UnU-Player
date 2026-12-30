@@ -23,9 +23,9 @@ class SettingsAwareScheduleRepository(
     private var delegate: ScheduleRepositoryImpl? = null
     private var configuration: Configuration? = null
 
-    override suspend fun load(forceRefresh: Boolean): ScheduleSnapshot {
+    override suspend fun load(forceRefresh: Boolean, onPreview: ((ScheduleSnapshot) -> Unit)?): ScheduleSnapshot {
         requireOnlineAnimeEnabled()
-        return current().load(forceRefresh)
+        return current().load(forceRefresh, onPreview)
     }
 
     override suspend fun loadSeason(year: Int, quarterMonth: Int, forceRefresh: Boolean): ScheduleSeasonSnapshot {

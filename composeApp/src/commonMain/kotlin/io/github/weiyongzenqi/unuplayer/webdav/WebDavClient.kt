@@ -30,9 +30,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
-import io.github.weiyongzenqi.unuplayer.core.network.hashPrefixMd5AndCancel
+import io.github.weiyongzenqi.unuplayer.core.network.fileRedirectStatuses
+import io.github.weiyongzenqi.unuplayer.core.network.isCompleteFileResponse
+import io.github.weiyongzenqi.unuplayer.core.network.resolveFileRedirect
+import io.github.weiyongzenqi.unuplayer.core.network.sameFileOrigin
+import io.github.weiyongzenqi.unuplayer.core.network.safeFileUrl
+import io.github.weiyongzenqi.unuplayer.core.network.withFileRedirects
+import io.github.weiyongzenqi.unuplayer.core.network.hashRemotePrefix
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
-import io.github.weiyongzenqi.unuplayer.util.resolveRangeTotalSize
 
 /**
  * WebDAV 客户端。参考 NipaPlay webdav_service.dart 的双轨实现, 用 Ktor 替代 Dart http。
@@ -53,6 +58,14 @@ class WebDavClient(
 ) {
 
     private val propfindStateMutex = Mutex()
+    private val mountPath by lazy { webDavMountPath(baseUrl) }
+
+    /** 同主机常同时反代多个应用。Basic 仅限登记的 WebDAV 挂载，签名下载端点独立取流。 */
+    private fun mayAuthenticate(url: String): Boolean {
+        val root = mountPath ?: return false
+        val path = webDavMountPath(url) ?: return false
+        return sameFileOrigin(baseUrl, url) && (root.isEmpty() || path == root || path.startsWith("$root/"))
+    }
     private var preferredPropfindCandidate: PropfindRequestCandidate? = null
 
     /** 标准 PROPFIND 请求体(NipaPlay webdav_service.dart:951-959)。 */
@@ -331,6 +344,7 @@ class WebDavClient(
      */
     suspend fun resolvePlaybackRequest(path: String): WebDavPlaybackRequest {
         val initialUrl = resolvePlayUrl(path)
+        if (!mayAuthenticate(initialUrl)) throw WebDavException("WebDAV 播放地址不在登记的挂载范围")
         val headers = playHeaders()
 
         val probeClient = httpClient.config { followRedirects = false }
@@ -354,7 +368,7 @@ class WebDavClient(
                         try {
                             PlaybackProbeResponse(
                                 statusCode = httpResponse.status.value,
-                                location = httpResponse.headers[HttpHeaders.Location],
+                                location = httpResponse.headers.getAll(HttpHeaders.Location)?.singleOrNull(),
                             )
                         } finally {
                             channel.cancel(null)
@@ -371,7 +385,7 @@ class WebDavClient(
                 if (response.statusCode in 200..299) {
                     return WebDavPlaybackRequest(currentUrl, if (sendAuthentication) headers else emptyMap())
                 }
-                if (response.statusCode !in PLAYBACK_REDIRECT_STATUS_CODES) {
+                if (response.statusCode !in fileRedirectStatuses) {
                     throw WebDavException(
                         "WebDAV 播放地址探测返回 HTTP ${response.statusCode}",
                         statusCode = response.statusCode,
@@ -384,8 +398,9 @@ class WebDavClient(
                 val redirectedUrl = resolveWebDavRedirectUrl(currentUrl, response.location)
                     ?: throw WebDavException("WebDAV 播放地址重定向缺少有效 Location")
                 val staysOnAuthenticatedOrigin = sendAuthentication &&
-                    webDavUrlsHaveSameOrigin(initialUrl, redirectedUrl)
-                if (headers.isEmpty() || !staysOnAuthenticatedOrigin) {
+                    mayAuthenticate(redirectedUrl)
+                val signed = Url(redirectedUrl).parameters.names().any { it.lowercase() in SIGNATURE_PARAMETERS }
+                if (headers.isEmpty() || !staysOnAuthenticatedOrigin || signed) {
                     return WebDavPlaybackRequest(
                         url = redirectedUrl,
                         headers = emptyMap(),
@@ -412,36 +427,7 @@ class WebDavClient(
      * @return (fileSize, fileHash); null=请求失败
      */
     suspend fun fetchRangeForHash(path: String): Pair<Long, String>? = try {
-        val url = resolvePlayUrl(path)
-        val limit = 16 * 1024 * 1024  // 16MB
-        httpClient.prepareRequest(url) {
-            method = HttpMethod.Get
-            header("Range", "bytes=0-${limit - 1}")
-            // 匿名(空凭据)时不发空 Authorization 头, 个别服务器/代理会拒绝空头。
-            authHeader().takeIf { it.isNotEmpty() }?.let { header("Authorization", it) }
-        }.execute { resp ->
-            val channel = resp.bodyAsChannel()
-            try {
-                // 206 Partial Content(支持 Range)或 200(忽略 Range、返回完整文件)均可接受。
-                if (!resp.status.isSuccess()) {
-                    null
-                } else {
-                    // 206/200 的 total 取值统一走 util(HttpUtils), 与 RemoteDanmakuHash 完全一致。
-                    val fileSize = resolveRangeTotalSize(
-                        contentRange = resp.headers["Content-Range"],
-                        contentLength = resp.headers["Content-Length"],
-                    )
-                    if (fileSize == null) {
-                        null
-                    } else {
-                        // 流式分块 MD5(对齐 RemoteDanmakuHash): 不整块分配 16MB ByteArray。
-                        Pair(fileSize, hashPrefixMd5AndCancel(channel, limit))
-                    }
-                }
-            } finally {
-                channel.cancel(null)
-            }
-        }
+        httpClient.hashRemotePrefix(resolvePlayUrl(path), playHeaders(), allowCredentials = ::mayAuthenticate)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Throwable) {
@@ -466,22 +452,18 @@ class WebDavClient(
                 return false
             }
             val url = resolvePlayUrl(path)
-            return httpClient.prepareRequest(url) {
-                method = HttpMethod.Get
-                // 匿名(空凭据)时不发空 Authorization 头, 个别服务器/代理会拒绝空头。
-                authHeader().takeIf { it.isNotEmpty() }?.let { header("Authorization", it) }
-            }.execute { resp ->
+            return httpClient.withFileRedirects(url, playHeaders(), allowCredentials = ::mayAuthenticate) { resp ->
                 val responseChannel = resp.bodyAsChannel()
                 channel = responseChannel
                 try {
-                    if (!resp.status.isSuccess()) {
+                    if (!resp.isCompleteFileResponse) {
                         deletePlatformFile(dest.path)
-                        return@execute false
+                        return@withFileRedirects false
                     }
                     val contentLength = resp.headers["Content-Length"]?.toLongOrNull()
                     if (contentLength != null && contentLength > maxBytes) {
                         deletePlatformFile(dest.path)
-                        return@execute false
+                        return@withFileRedirects false
                     }
 
                     val buffer = ByteArray(64 * 1024)
@@ -502,8 +484,9 @@ class WebDavClient(
                     } finally {
                         output.close()
                     }
-                    if (exceeded) deletePlatformFile(dest.path)
-                    !exceeded
+                    val complete = !exceeded && (contentLength == null || contentLength == total)
+                    if (!complete) deletePlatformFile(dest.path)
+                    complete
                 } finally {
                     responseChannel.cancel(null)
                 }
@@ -553,14 +536,10 @@ class WebDavClient(
      */
     suspend fun fetchText(path: String): String? = try {
         val url = resolvePlayUrl(path)
-        httpClient.prepareRequest(url) {
-            method = HttpMethod.Get
-            // 匿名(空凭据)时不发空 Authorization 头, 个别服务器/代理会拒绝空头。
-            authHeader().takeIf { it.isNotEmpty() }?.let { header("Authorization", it) }
-        }.execute { resp ->
+        httpClient.withFileRedirects(url, playHeaders(), allowCredentials = ::mayAuthenticate) { resp ->
             val channel = resp.bodyAsChannel()
             try {
-                if (!resp.status.isSuccess()) null else readLimitedText(channel)
+                if (!resp.isCompleteFileResponse) null else readLimitedText(channel).removePrefix("\uFEFF")
             } finally {
                 channel.cancel(null)
             }
@@ -644,14 +623,10 @@ class WebDavClient(
      */
     suspend fun fetchBytesStrict(path: String): ByteArray {
         val url = resolvePlayUrl(path)
-        return httpClient.prepareRequest(url) {
-            method = HttpMethod.Get
-            // 匿名(空凭据)时不发空 Authorization 头, 个别服务器/代理会拒绝空头。
-            authHeader().takeIf { it.isNotEmpty() }?.let { header("Authorization", it) }
-        }.execute { resp ->
+        return httpClient.withFileRedirects(url, playHeaders(), allowCredentials = ::mayAuthenticate) { resp ->
             val channel = resp.bodyAsChannel()
             try {
-                if (!resp.status.isSuccess()) {
+                if (!resp.isCompleteFileResponse) {
                     throw WebDavException(
                         "拉取文件失败: ${resp.status}",
                         statusCode = resp.status.value,
@@ -796,12 +771,14 @@ data class WebDavPlaybackRequest(
     val url: String,
     val headers: Map<String, String>,
     val redirectPolicy: HttpRedirectPolicy = HttpRedirectPolicy.DENY,
-)
+) {
+    override fun toString(): String = "WebDavPlaybackRequest(redirectPolicy=$redirectPolicy)"
+}
 
 private const val DEFAULT_FALLBACK_REQUEST_INTERVAL_MS = 75L
 private const val MAX_PROPFIND_CANDIDATES = 15
 private const val MAX_PLAYBACK_REDIRECTS = 5
-private val PLAYBACK_REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+private val SIGNATURE_PARAMETERS = setOf("sig", "sign", "signature", "token", "x-amz-signature", "x-goog-signature")
 
 /** readLimitedText 起始缓冲: 小目录响应无需一次性分配 8MiB+1, 按需倍增到上限。 */
 private const val INITIAL_LIMITED_READ_BUFFER_SIZE = 64 * 1024
@@ -960,51 +937,22 @@ internal fun resolveWebDavUrl(baseUrl: String, path: String): String {
     }
 }
 
+private fun webDavMountPath(value: String): String? {
+    val encoded = safeFileUrl(value)?.encodedPath ?: return null
+    val decoded = percentDecodeWebDav(encoded)
+    if ('\\' in decoded || decoded.any { it.code < 32 || it.code == 127 } ||
+        decoded.split('/').any { it == ".." || it == "." } || ambiguousWebDavPath.containsMatchIn(decoded)
+    ) return null
+    return decoded.trimEnd('/')
+}
+
+private val ambiguousWebDavPath = Regex("%(?:2e|2f|5c|25)", RegexOption.IGNORE_CASE)
+
 /** 使用 Ktor 结构化 URL 比较 origin；[Url.port] 会把省略端口归一为协议默认端口。 */
-internal fun webDavUrlsHaveSameOrigin(first: String, second: String): Boolean {
-    val firstUrl = runCatching { Url(first) }.getOrNull() ?: return false
-    val secondUrl = runCatching { Url(second) }.getOrNull() ?: return false
-    val firstProtocol = firstUrl.protocolOrNull
-    val secondProtocol = secondUrl.protocolOrNull
-    if (firstProtocol !in setOf(URLProtocol.HTTP, URLProtocol.HTTPS)) return false
-    if (secondProtocol !in setOf(URLProtocol.HTTP, URLProtocol.HTTPS)) return false
-    return firstProtocol == secondProtocol &&
-        firstUrl.host.equals(secondUrl.host, ignoreCase = true) &&
-        firstUrl.port == secondUrl.port
-}
+internal fun webDavUrlsHaveSameOrigin(first: String, second: String): Boolean = sameFileOrigin(first, second)
 
-/** 解析 HTTP Location；去掉 fragment、规范化相对路径中的点段，并拒绝 userInfo/非 HTTP(S)。 */
-internal fun resolveWebDavRedirectUrl(currentUrl: String, location: String?): String? {
-    val target = location?.trim().orEmpty()
-    if (target.isEmpty()) return null
-    val base = runCatching { Url(currentUrl) }.getOrNull() ?: return null
-    val baseProtocol = base.protocolOrNull
-    if (baseProtocol !in setOf(URLProtocol.HTTP, URLProtocol.HTTPS)) return null
-    val baseScheme = if (baseProtocol == URLProtocol.HTTPS) "https" else "http"
-
-    val currentWithoutFragment = currentUrl.substringBefore('#')
-    val schemeSeparator = currentWithoutFragment.indexOf("://")
-    if (schemeSeparator < 0) return null
-    val authorityEnd = currentWithoutFragment.indexOf('/', schemeSeparator + 3)
-    val origin = if (authorityEnd < 0) currentWithoutFragment else currentWithoutFragment.substring(0, authorityEnd)
-    val resolved = when {
-        target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true) -> target
-        target.startsWith("//") -> "$baseScheme:$target"
-        target.startsWith('/') -> origin + normalizeRedirectPath(target)
-        target.startsWith('?') -> origin + base.encodedPath + target
-        target.startsWith('#') -> currentWithoutFragment
-        else -> {
-            val directory = base.encodedPath.substringBeforeLast('/', missingDelimiterValue = "") + "/"
-            origin + normalizeRedirectPath(directory + target)
-        }
-    }.substringBefore('#')
-
-    val parsed = runCatching { Url(resolved) }.getOrNull() ?: return null
-    if (parsed.protocolOrNull !in setOf(URLProtocol.HTTP, URLProtocol.HTTPS)) return null
-    if (parsed.user != null || parsed.password != null) return null
-    if (baseProtocol == URLProtocol.HTTPS && parsed.protocolOrNull != URLProtocol.HTTPS) return null
-    return parsed.toString().substringBefore('#')
-}
+internal fun resolveWebDavRedirectUrl(currentUrl: String, location: String?): String? =
+    resolveFileRedirect(currentUrl, location)
 
 private fun canonicalWebDavRedirectUrl(value: String): String = runCatching {
     val parsed = Url(value)
@@ -1012,22 +960,6 @@ private fun canonicalWebDavRedirectUrl(value: String): String = runCatching {
     "$protocol://${parsed.host.lowercase()}:${parsed.port}${parsed.encodedPath}" +
         parsed.encodedQuery.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
 }.getOrDefault(value.substringBefore('#'))
-
-private fun normalizeRedirectPath(pathAndSuffix: String): String {
-    val suffixIndex = pathAndSuffix.indexOfFirst { it == '?' || it == '#' }
-    val rawPath = if (suffixIndex < 0) pathAndSuffix else pathAndSuffix.substring(0, suffixIndex)
-    val suffix = if (suffixIndex < 0) "" else pathAndSuffix.substring(suffixIndex)
-    val segments = mutableListOf<String>()
-    rawPath.split('/').forEach { segment ->
-        when (segment) {
-            "", "." -> Unit
-            ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
-            else -> segments += segment
-        }
-    }
-    val trailingSlash = rawPath.endsWith('/') && segments.isNotEmpty()
-    return "/${segments.joinToString("/")}${if (trailingSlash) "/" else ""}$suffix"
-}
 
 /**
  * 绝对 href 安全校验(同源 + 禁 userinfo), 供 [resolveWebDavUrl]/[buildWebDavRequestUrl] 共用。

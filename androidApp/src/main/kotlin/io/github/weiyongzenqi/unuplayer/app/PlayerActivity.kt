@@ -190,6 +190,7 @@ class PlayerActivity : ComponentActivity() {
                                     itemId = mediaServerItemId,
                                     startPositionMs = mediaServerStartPositionMs,
                                 ),
+                                resolveRedirects = true,
                             )
                         }
                         val plan = prepared.plan
@@ -197,9 +198,10 @@ class PlayerActivity : ComponentActivity() {
                             "媒体服务器播放计划与启动定位不匹配"
                         }
                         PreparedPlayerPlayback(
-                            url = plan.url,
-                            headers = plan.headers,
-                            httpRedirectPolicy = HttpRedirectPolicy.DENY,
+                            url = prepared.stream.url,
+                            recordUrl = plan.url.substringBefore('?'),
+                            headers = prepared.stream.headers,
+                            httpRedirectPolicy = prepared.stream.redirectPolicy,
                             contentUri = null,
                             mediaKey = plan.historyMediaKey,
                             sourceKind = plan.vendor.sourceKind,
@@ -341,8 +343,12 @@ class PlayerActivity : ComponentActivity() {
                             bangumiEndpoints = settings.bangumiEndpoints(),
                             initialPositionMs = playback.initialPositionMs,
                             mediaServerPlayback = playback.mediaServerPlayback,
-                            // 媒体服务器弹幕识别与其它来源一致: 哈希经无重定向安全变体拉取(computeHash),
-                            // 文件名匹配用条目标题, 手动匹配缓存按哈希命中。
+                            // 哈希从登记地址独立取样，不复用播放器正在消费的临时签名。
+                            webDavHash = webDavConnectionId(playback.mediaKey)?.let { connectionId ->
+                                suspend {
+                                    webDavConnRepo.fetchRangeForHash(connectionId, playback.recordUrl)
+                                }
+                            },
                             recognizeAnime = settings.recognizeAnime,
                             animePortraitPlaybackEnabled = settings.animePortraitPlaybackEnabled,
                             animePortraitCommentsHiddenByDefault = settings.animePortraitCommentsHiddenByDefault,

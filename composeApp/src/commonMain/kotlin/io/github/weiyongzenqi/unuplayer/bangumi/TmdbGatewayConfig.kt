@@ -22,8 +22,10 @@ internal object TmdbGatewayConfig {
         "/tmdb",
     )
 
-    fun apiKey(): String =
-        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+    fun apiKey(): String = apiKey(io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.snapshot)
+
+    internal fun apiKey(snapshot: io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionSnapshot): String =
+        snapshot.apiKey.ifBlank {
             decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
         }
 }

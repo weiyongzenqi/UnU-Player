@@ -10,16 +10,21 @@ data class GatewayConnectionOptions(
     val gatewayBaseUrl: String = "",
 )
 
+/** 同一批端点和密钥共同发布。普通类避免默认 toString 展开密钥。 */
+internal class GatewayConnectionSnapshot(val options: GatewayConnectionOptions, val apiKey: String) {
+    val endpoints by lazy { GatewayEndpoints(options) }
+}
+
 internal object GatewayConnectionPolicy {
-    private val state = MutableStateFlow(GatewayConnectionOptions())
-    private val secret = MutableStateFlow("")
-    val current: GatewayConnectionOptions get() = state.value
+    private val state = MutableStateFlow(GatewayConnectionSnapshot(GatewayConnectionOptions(), ""))
+    val snapshot: GatewayConnectionSnapshot get() = state.value
+    val current: GatewayConnectionOptions get() = snapshot.options
     fun configure(options: GatewayConnectionOptions, apiKey: String) {
-        state.value = options.copy(gatewayBaseUrl = normalizeGatewayBaseUrl(options.gatewayBaseUrl))
-        secret.value = apiKey
+        val normalized = options.copy(gatewayBaseUrl = normalizeGatewayBaseUrl(options.gatewayBaseUrl))
+        state.value = GatewayConnectionSnapshot(normalized, apiKey)
     }
-    fun apiKeyOverride(): String = secret.value
-    fun gatewayBaseUrlOverride(): String = state.value.gatewayBaseUrl
+    fun apiKeyOverride(): String = snapshot.apiKey
+    fun gatewayBaseUrlOverride(): String = current.gatewayBaseUrl
 
     /**
      * 校验并规范化自定义网关基础地址：

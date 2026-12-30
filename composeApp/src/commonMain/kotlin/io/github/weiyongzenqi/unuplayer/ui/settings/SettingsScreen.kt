@@ -1,17 +1,19 @@
 package io.github.weiyongzenqi.unuplayer.ui.settings
 
 import io.github.weiyongzenqi.unuplayer.ui.AppBackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Article
@@ -55,8 +57,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -303,13 +308,7 @@ fun SettingsScreen(
         ) {
             val s = section
             if (s == null) {
-                val roots = SettingsSection.entries.filter { it.parent == null }
-                roots.forEachIndexed { index, cat ->
-                    item(key = cat.name) { CategoryRow(cat) { sectionKey = cat.name } }
-                    if (index < roots.lastIndex) {
-                        item { HorizontalDivider() }
-                    }
-                }
+                categoryItems(parent = null) { sectionKey = it.name }
             } else {
                 when (s) {
                     SettingsSection.PLAYBACK -> playbackItems(state, scope, repository)
@@ -331,11 +330,7 @@ fun SettingsScreen(
                     SettingsSection.INTERFACE -> interfaceItems(state, scope, repository, scheduleAvailable)
                     SettingsSection.GATEWAY -> item { GatewayConnectionSettingsSlot(repository) }
                     SettingsSection.OTHER -> {
-                        val children = SettingsSection.entries.filter { it.parent == SettingsSection.OTHER }
-                        children.forEachIndexed { index, child ->
-                            item(key = child.name) { CategoryRow(child) { sectionKey = child.name } }
-                            item { HorizontalDivider() }
-                        }
+                        categoryItems(parent = s) { sectionKey = it.name }
                         // 低频且风险高的开关固定放在「其他」最底部，避免误触。
                         item { SubsectionTitle("安全与诊断") }
                         securityItems(state, scope, repository)
@@ -392,19 +387,19 @@ enum class SettingsSection(
     /** 非空表示这是某个分类的子页，只在父分类页面里以入口行的形式出现。 */
     val parent: SettingsSection? = null,
 ) {
-    PLAYBACK("播放", Icons.Rounded.PlayCircle, "解码、音频后端、HDR、缓存、倍速"),
-    SUBTITLE("字幕", Icons.Rounded.Subtitles, "样式、字体、颜色、默认匹配"),
-    PLAYBACK_HISTORY("播放记录", Icons.Rounded.History, "续播、进度、弹幕匹配、同步"),
-    ANIME("番剧", Icons.Rounded.LiveTv, "番剧识别开关"),
-    POSTER_WALL("海报墙", Icons.Rounded.VideoLibrary, "扫描、季徽章、图片缓存上限"),
-    INTERFACE("界面", Icons.Rounded.Palette, "启动首页、窗口行为、主题、动态取色、返回动画"),
-    OTHER("其他", Icons.Rounded.MoreVert, "媒体库、网关、Ani-RSS、WebDAV、缓存"),
-    LIBRARY_MANAGEMENT("媒体库管理", Icons.Rounded.VideoLibrary, "刮削库、导入导出、屏蔽恢复", OTHER),
-    GATEWAY("网关", Icons.Rounded.Cloud, "独立密钥、优选 IP、IPv4/IPv6", OTHER),
-    WEBDAV("WebDAV", Icons.Rounded.Cloud, "默认连接/目录、排序、Season、面包屑、搜索", OTHER),
-    ANI_RSS("Ani-RSS", Icons.Rounded.Cloud, "地址、密钥与连接验证", OTHER),
-    CACHE("缓存管理", Icons.Rounded.Storage, "分类占用、单项清理、数据库维护", OTHER),
-    ABOUT("关于", Icons.Rounded.Info, "开源依赖与项目地址"),
+    PLAYBACK("播放", Icons.Rounded.PlayCircle, "解码、音频、HDR 与倍速"),
+    SUBTITLE("字幕", Icons.Rounded.Subtitles, "字体、样式与自动选轨"),
+    PLAYBACK_HISTORY("播放记录", Icons.Rounded.History, "续播进度与跨设备同步"),
+    ANIME("番剧", Icons.Rounded.LiveTv, "番剧识别、刮削与弹幕"),
+    POSTER_WALL("海报墙", Icons.Rounded.VideoLibrary, "海报布局、排序与扫描"),
+    INTERFACE("界面", Icons.Rounded.Palette, "启动首页、主题与动效"),
+    OTHER("其他", Icons.Rounded.MoreVert, "媒体库、网络服务与缓存"),
+    LIBRARY_MANAGEMENT("媒体库管理", Icons.Rounded.VideoLibrary, "建库、迁移与屏蔽管理", OTHER),
+    GATEWAY("网关", Icons.Rounded.Cloud, "地址、密钥与优选 IP", OTHER),
+    WEBDAV("WebDAV", Icons.Rounded.Cloud, "默认目录、排序与搜索", OTHER),
+    ANI_RSS("Ani-RSS", Icons.Rounded.Cloud, "服务器连接与验证", OTHER),
+    CACHE("缓存管理", Icons.Rounded.Storage, "空间清理与数据库维护", OTHER),
+    ABOUT("关于", Icons.Rounded.Info, "项目地址与开源许可"),
 }
 
 @Composable
@@ -528,30 +523,77 @@ private fun AniRssSettingsSlot(repository: AniRssRepository?, onlineEnabled: Boo
 
 private data class AniRssSettingsMessage(val text: String, val isError: Boolean)
 
-@Composable
-private fun CategoryRow(cat: SettingsSection, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(cat.icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.width(16.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(cat.title, style = MaterialTheme.typography.titleMedium)
+private val categoryGroups = SettingsSection.entries.groupBy { it.parent }.mapValues { (_, sections) ->
+    sections.groupBy { section ->
+        when (section) {
+            SettingsSection.PLAYBACK, SettingsSection.SUBTITLE, SettingsSection.PLAYBACK_HISTORY -> "观看"
+            SettingsSection.ANIME, SettingsSection.POSTER_WALL -> "番剧与海报"
+            SettingsSection.INTERFACE, SettingsSection.OTHER, SettingsSection.ABOUT -> "应用"
+            SettingsSection.LIBRARY_MANAGEMENT, SettingsSection.CACHE -> "媒体与存储"
+            SettingsSection.GATEWAY, SettingsSection.WEBDAV, SettingsSection.ANI_RSS -> "连接与订阅"
+        }
+    }
+}
+
+private fun LazyListScope.categoryItems(parent: SettingsSection?, onSelect: (SettingsSection) -> Unit) {
+    categoryGroups.getValue(parent).forEach { (title, sections) ->
+        item(key = "heading-${sections.first().name}") {
             Text(
-                cat.summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                title,
+                modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 8.dp).semantics { heading() },
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
-        Icon(
-            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        sections.forEachIndexed { index, section ->
+            item(key = section.name) {
+                CategoryRow(section, first = index == 0, last = index == sections.lastIndex) { onSelect(section) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryRow(cat: SettingsSection, first: Boolean, last: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val top = if (first) 16.dp else 0.dp
+    val bottom = if (last) 16.dp else 0.dp
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = if (last) 8.dp else 0.dp)
+            .clip(RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom))
+            .background(colors.surfaceContainerLow),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                Modifier.size(36.dp).background(colors.primaryContainer, RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(cat.icon, contentDescription = null, modifier = Modifier.size(20.dp), tint = colors.onPrimaryContainer)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(cat.title, style = MaterialTheme.typography.titleMedium, color = colors.onSurface)
+                Text(cat.summary, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+                tint = colors.onSurfaceVariant,
+            )
+        }
+        if (!last) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 62.dp, end = 14.dp),
+                color = colors.outlineVariant.copy(alpha = 0.45f),
+            )
+        }
     }
 }
 
@@ -832,7 +874,7 @@ private fun LazyListScope.animeItems(
     item { SubsectionTitle("在线刮削(补全缺元数据番剧)") }
     item {
         Text(
-            "自动从弹弹play / Bangumi 刮回标题、季照、集标题; NFO 已全面只补缺项, 可手动换源覆盖。",
+            "自动补全仅适用于锚点库。NFO 库读取媒体源中的文件，可手动补刮或纠正。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -842,7 +884,7 @@ private fun LazyListScope.animeItems(
         val current = runCatching { ScrapeTriggerMode.valueOf(state.scrapeTriggerMode) }
             .getOrDefault(ScrapeTriggerMode.LAZY)
         Text(
-            "自动触发",
+            "锚点库自动触发",
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.padding(horizontal = 16.dp),
         )
@@ -858,6 +900,12 @@ private fun LazyListScope.animeItems(
                 )
             }
         }
+        Text(
+            "基础补全季照、剧集等缺项。全面补全还会检查简介和 TMDB 关联。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
     }
     item {
         Text(
@@ -966,7 +1014,7 @@ private fun LazyListScope.animeItems(
                 scope.launch {
                     testResult = runSuspendCatching {
                         withContext(Dispatchers.IO) {
-                            val api = if (state.dandanplayUseProxy) DandanplayApi(baseUrl = DandanplayProxyConfig.proxyUrl(), proxyApiKey = DandanplayProxyConfig.apiKey()) else DandanplayApi(state.dandanplayAppId, state.dandanplayAppSecret)
+                            val api = if (state.dandanplayUseProxy) DandanplayProxyConfig.createApi() else DandanplayApi(state.dandanplayAppId, state.dandanplayAppSecret)
                             val r = api.searchEpisodesByTmdb(206629L)
                             val first = r.animes.firstOrNull()
                             "✅ 连接成功: 匹配 ${r.animes.size} 部番剧" +
@@ -1013,7 +1061,7 @@ private fun LazyListScope.animeItems(
                 scope.launch {
                     matchResult = runSuspendCatching {
                         withContext(Dispatchers.IO) {
-                            val api = if (state.dandanplayUseProxy) DandanplayApi(baseUrl = DandanplayProxyConfig.proxyUrl(), proxyApiKey = DandanplayProxyConfig.apiKey()) else DandanplayApi(state.dandanplayAppId, state.dandanplayAppSecret)
+                            val api = if (state.dandanplayUseProxy) DandanplayProxyConfig.createApi() else DandanplayApi(state.dandanplayAppId, state.dandanplayAppSecret)
                             val matcher = DanmakuMatcher(api)
                             val fileName = "[LoliHouse] 义妹生活 S01E03-反射与修正.mkv"
                             // 1. tmdb 快速匹配(url 含 tmdbid=206629)

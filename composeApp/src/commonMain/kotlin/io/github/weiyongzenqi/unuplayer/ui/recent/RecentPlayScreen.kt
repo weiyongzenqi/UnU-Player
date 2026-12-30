@@ -19,8 +19,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -31,7 +37,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,7 +46,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.media.PlayableMedia
@@ -57,6 +61,7 @@ import io.github.weiyongzenqi.unuplayer.library.ScrapedLibraryRepository
 import io.github.weiyongzenqi.unuplayer.playback.PlaybackRecordRepository
 import io.github.weiyongzenqi.unuplayer.playback.sync.PlaybackSyncTrigger
 import io.github.weiyongzenqi.unuplayer.schedule.ScheduleRepository
+import io.github.weiyongzenqi.unuplayer.ui.AppBackHandler
 import io.github.weiyongzenqi.unuplayer.ui.posterwall.AnimeDetailScreen
 
 /**
@@ -80,9 +85,10 @@ fun RecentPlayScreen(
     playbackRepo: PlaybackRecordRepository?,
     scheduleRepo: ScheduleRepository?,
     playbackSyncTrigger: PlaybackSyncTrigger?,
+    historyContent: @Composable () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val settings by settingsRepo.state.collectAsStateWithLifecycle()
+    val playbackVersion = playbackRepo?.changeVersion?.collectAsStateWithLifecycle()?.value ?: 0L
 
     // 页面级媒体来源缓存(跨库租用, 离页关闭)
     val mediaSourceCache = remember(mediaSourceFactory) { MediaSourceCache(mediaSourceFactory) }
@@ -91,13 +97,15 @@ fun RecentPlayScreen(
     var libraries by remember { mutableStateOf<List<LibraryConfig>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     // D-V01: 初始加载失败(DB 错误)与「真无数据」分开。loadError 非空 -> 错误态(可重试),
-    // 不再把异常吞成 loading=false + 空列表 -> 伪装成"暂无播放记录"。
+    // 不再把异常吞成 loading=false + 空列表 -> 伪装成"暂无番剧进度"。
     var loadError by remember { mutableStateOf<String?>(null) }
     var refreshError by remember { mutableStateOf<String?>(null) }
     // 重试令牌: 点击重试自增触发 LaunchedEffect 重跑加载。
     var reloadToken by remember { mutableStateOf(0) }
+    var loadedRequest by remember { mutableStateOf<Pair<Long, Int>?>(null) }
     var selectedShowId by rememberSaveable { mutableStateOf<Long?>(null) }
     var selectedShowLibraryId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var historyVisible by rememberSaveable { mutableStateOf(false) }
 
     // 扫描配置(详情页单番剧刷新用)
     val scanConfig = remember(
@@ -125,14 +133,29 @@ fun RecentPlayScreen(
         }
     }
 
-    // 初始加载: 所有库 + 最近播放列表。reloadToken 变化(重试)时重跑。
-    LaunchedEffect(reloadToken) {
+    // 覆盖层内合并多次更新，返回后只读一次。播放器延迟提交时，新版本会取消旧查询。
+    val request = playbackVersion to reloadToken
+    val covered = historyVisible || selectedShowId != null
+    LaunchedEffect(request, covered) {
+        if (loadedRequest == request || (covered && loadedRequest != null)) return@LaunchedEffect
+        if (loadedRequest != null) {
+            runSuspendCatching { scrapedRepo.listRecentlyPlayed(null, 100) }.fold(
+                onSuccess = {
+                    shows = it
+                    loadedRequest = request
+                    refreshError = null
+                },
+                onFailure = { refreshError = "最近播放刷新失败" },
+            )
+            return@LaunchedEffect
+        }
         loading = true
         loadError = null
         runSuspendCatching { loadRecentPlaySnapshot(scrapedRepo) }.fold(
             onSuccess = { snapshot ->
                 libraries = snapshot.libraries
                 shows = snapshot.shows
+                loadedRequest = request
                 refreshError = null
             },
             onFailure = {
@@ -140,19 +163,6 @@ fun RecentPlayScreen(
             },
         )
         loading = false
-    }
-
-    // 重载最近播放列表(详情页返回/番剧变化后刷新排序)
-    suspend fun reloadShows() {
-        runSuspendCatching { scrapedRepo.listRecentlyPlayed(null, 100) }.fold(
-            onSuccess = {
-                shows = it
-                refreshError = null
-            },
-            onFailure = {
-                refreshError = "最近播放刷新失败"
-            },
-        )
     }
 
     // 记住最近打开的番剧: 退出动画期间(selectedShowId 已置 null)仍需渲染详情做滑出动画
@@ -167,11 +177,20 @@ fun RecentPlayScreen(
 
     val gridState = rememberLazyGridState()
 
+    fun closeHistory() {
+        if (!historyVisible) return
+        historyVisible = false
+    }
+    AppBackHandler(enabled = historyVisible) { closeHistory() }
+
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Scaffold(
             topBar = {
                 TopAppBar(
                     title = { Text("最近播放") },
+                    actions = {
+                        TextButton(onClick = { historyVisible = true }) { Text("播放记录") }
+                    },
                 )
             },
         ) { padding ->
@@ -206,11 +225,11 @@ fun RecentPlayScreen(
                     shows.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
-                                "暂无播放记录",
+                                "暂无番剧进度",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                "去影视源播一部吧",
+                                "外部文件可在右上角「播放记录」中查看",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 8.dp),
@@ -273,10 +292,34 @@ fun RecentPlayScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { scope.launch { reloadShows() } }) {
+                        TextButton(onClick = { reloadToken++ }) {
                             Text("重试")
                         }
                     }
+                }
+            }
+        }
+
+        // 复用设置里的记录列表，查看列表不会触发播放或解析外部链接。
+        AnimatedVisibility(
+            visible = historyVisible,
+            enter = slideInHorizontally { it } + fadeIn(),
+            exit = slideOutHorizontally { it } + fadeOut(),
+        ) {
+            Scaffold(
+                topBar = {
+                    TopAppBar(
+                        title = { Text("最近播放") },
+                        navigationIcon = {
+                            IconButton(onClick = { closeHistory() }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                            }
+                        },
+                    )
+                },
+            ) { padding ->
+                Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
+                    historyContent()
                 }
             }
         }
@@ -307,9 +350,7 @@ fun RecentPlayScreen(
                     scanConfig = scanConfig,
                     globalSettings = settings,
                     onPlay = onPlay,
-                    onShowChanged = {
-                        scope.launch { reloadShows() }
-                    },
+                    onShowChanged = { reloadToken++ },
                     onScheduleWatchChanged = {
                         playbackSyncTrigger?.scheduleDebouncedPush(settings)
                     },
@@ -317,7 +358,7 @@ fun RecentPlayScreen(
                         selectedShowId = null
                         selectedShowLibraryId = null
                         // 返回时重载, 反映刚播的集(last_played_at 更新, 排到前面)
-                        scope.launch { reloadShows() }
+                        reloadToken++
                     },
                 )
             }

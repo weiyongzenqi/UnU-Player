@@ -52,7 +52,7 @@ actual object NfoParser {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "actor" -> { insideActor = true; resetText() }
                     "tmdbid", "title", "originaltitle", "year", "plot",
-                    "rating", "releasedate", "genre", "studio" -> resetText()
+                    "rating", "releasedate", "premiered", "genre", "studio" -> resetText()
                 }
                 XmlPullParser.TEXT -> parser.text?.let(textBuf::append)
                 XmlPullParser.END_TAG -> {
@@ -83,8 +83,10 @@ actual object NfoParser {
                             if (!insideActor) rating = collectedText().toDoubleOrNull()
                             resetText()
                         }
-                        "releasedate" -> {
-                            if (!insideActor) releaseDate = collectedText().ifEmpty { null }
+                        "releasedate", "premiered" -> {
+                            if (!insideActor && (releaseDate == null || parser.name == "releasedate")) {
+                                collectedText().takeIf { it.isNotBlank() }?.let { releaseDate = it }
+                            }
                             resetText()
                         }
                         "genre" -> {
@@ -133,7 +135,7 @@ actual object NfoParser {
         while (parser.eventType != XmlPullParser.END_DOCUMENT) {
             when (parser.eventType) {
                 XmlPullParser.START_TAG -> when (parser.name) {
-                    "seasonnumber", "title", "year", "releasedate" -> resetText()
+                    "seasonnumber", "title", "year", "releasedate", "premiered" -> resetText()
                 }
                 XmlPullParser.TEXT -> parser.text?.let(textBuf::append)
                 XmlPullParser.END_TAG -> {
@@ -141,7 +143,12 @@ actual object NfoParser {
                         "seasonnumber" -> { seasonNumber = collectedText().toIntOrNull(); resetText() }
                         "title" -> { title = collectedText().ifEmpty { null }; resetText() }
                         "year" -> { year = collectedText().toIntOrNull(); resetText() }
-                        "releasedate" -> { releaseDate = collectedText().ifEmpty { null }; resetText() }
+                        "releasedate", "premiered" -> {
+                            if (releaseDate == null || parser.name == "releasedate") {
+                                collectedText().takeIf { it.isNotBlank() }?.let { releaseDate = it }
+                            }
+                            resetText()
+                        }
                     }
                 }
             }

@@ -15,8 +15,12 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.weiyongzenqi.unuplayer.domain.SettingsRepositoryProvider
+import io.github.weiyongzenqi.unuplayer.domain.SettingsLoadState
+import kotlinx.coroutines.flow.first
 import io.github.weiyongzenqi.unuplayer.library.PosterWallScanCoordinator
 import io.github.weiyongzenqi.unuplayer.library.BatchScrapeCoordinator
+import io.github.weiyongzenqi.unuplayer.library.ScrapeFactory
+import io.github.weiyongzenqi.unuplayer.library.createAndroidScraper
 import io.github.weiyongzenqi.unuplayer.mediaserver.AndroidMediaServerClientIdentityProvider
 import io.github.weiyongzenqi.unuplayer.mediaserver.MediaServerConnectionRepositoryProvider
 import io.github.weiyongzenqi.unuplayer.mediaserver.MediaServerConnectionService
@@ -107,6 +111,15 @@ class MainActivity : ComponentActivity() {
             ),
             aniRssRepository = AniRssRepositoryProvider.get(applicationContext, settingsRepo),
         )
+
+        // 海报墙与时间表可同时存在，也可能都不在前台。只在入口订阅一次扫描完成任务。
+        appScope.launch {
+            settingsRepo.loadState.first { it == SettingsLoadState.Loaded }
+            val batch = requireNotNull(deps.batchScrapeCoordinator)
+            requireNotNull(deps.posterWallScanCoordinator).followUps.observe(settingsRepo.state, batch) { settings ->
+                ScrapeFactory.createAndroidScraper(applicationContext, settings, scrapedRepo)
+            }
+        }
 
         // 设置驱动日志目录: 开启且选了目录 → 写; 否则不写。随设置变化更新。
         appScope.launch {

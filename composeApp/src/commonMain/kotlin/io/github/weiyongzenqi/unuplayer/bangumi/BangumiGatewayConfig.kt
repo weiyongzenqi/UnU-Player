@@ -6,6 +6,8 @@ import io.github.weiyongzenqi.unuplayer.core.network.GatewayEndpointResolver
 import io.github.weiyongzenqi.unuplayer.core.network.HostRateLimit
 import io.github.weiyongzenqi.unuplayer.core.network.RetryAfter
 import io.github.weiyongzenqi.unuplayer.core.network.isGatewayEndpointUrl
+import io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionSnapshot
+import io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.core.security.GATEWAY_CLIENT_MASK
 import io.github.weiyongzenqi.unuplayer.core.security.OBFUSCATED_GATEWAY_API_KEY_HEX
@@ -52,8 +54,10 @@ internal object BangumiGatewayConfig {
 
     fun imageBaseUrl(): String = GatewayEndpointResolver.resolve(builtinImageBaseUrl(), "/bgm/i")
 
-    fun apiKey(): String =
-        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+    fun apiKey(): String = apiKey(GatewayConnectionPolicy.snapshot)
+
+    internal fun apiKey(snapshot: GatewayConnectionSnapshot): String =
+        snapshot.apiKey.ifBlank {
             decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
         }
 }
@@ -124,7 +128,6 @@ class BangumiGatewayEndpoint(
 ) {
     private val baseOverride = baseUrl
     private val base: String get() = (baseOverride ?: BangumiGatewayConfig.apiBaseUrl()).trimEnd('/')
-    private val key: String get() = apiKey ?: BangumiGatewayConfig.apiKey()
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -229,13 +232,18 @@ class BangumiGatewayEndpoint(
     ): String {
         // 进程级节流门: 所有 BangumiGatewayEndpoint 实例(刮削/评论/目录)共享单调时钟窗口。
         BangumiGatewayRequestGate.awaitRequestSlot()
-        val requestUrl = base + path
+        // 等待主机退避时设置可能变化。地址与密钥取自同一快照，旧端点不可获得新密钥。
+        val snapshot = GatewayConnectionPolicy.snapshot
+        val current = snapshot.endpoints.bangumi.toString().trimEnd('/')
+        val endpoint = baseOverride?.trimEnd('/') ?: current
+        val key = apiKey ?: if (endpoint == current) BangumiGatewayConfig.apiKey(snapshot) else null
+        val requestUrl = endpoint + path
         HostRateLimit.awaitUrl(requestUrl)
         return httpClient.prepareRequest(requestUrl) {
             this.method = method
             header(HttpHeaders.Accept, ContentType.Application.Json.toString())
             header(HttpHeaders.UserAgent, USER_AGENT)
-            header("X-API-Key", key)
+            key?.let { header("X-API-Key", it) }
             parameters.forEach { (name, value) -> parameter(name, value) }
             body?.let {
                 header(HttpHeaders.ContentType, ContentType.Application.Json.toString())
@@ -277,11 +285,14 @@ private data class GatewaySearchRequest(
 )
 
 /** 网关资源（完整 origin + 已知模块路径前缀，与严格抓取/并发判定一致）的鉴权头。 */
-internal fun gatewayImageAuthHeaders(url: String): Map<String, String> =
-    if (isGatewayEndpointUrl(url)) {
+internal fun gatewayImageAuthHeaders(
+    url: String,
+    snapshot: GatewayConnectionSnapshot = GatewayConnectionPolicy.snapshot,
+): Map<String, String> =
+    if (isGatewayEndpointUrl(url, snapshot)) {
         mapOf(
             HttpHeaders.UserAgent to APP_USER_AGENT,
-            "X-API-Key" to BangumiGatewayConfig.apiKey(),
+            "X-API-Key" to BangumiGatewayConfig.apiKey(snapshot),
         )
     } else emptyMap()
 

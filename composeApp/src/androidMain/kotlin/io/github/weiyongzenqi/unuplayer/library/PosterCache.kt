@@ -10,11 +10,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /** Android 海报/缩略图缓存：按目标 single-flight、临时文件原子发布、近似 LRU 容量淘汰。 */
 class PosterCache internal constructor(
@@ -416,20 +420,32 @@ class PosterCache internal constructor(
     }
 
     private fun trimLocked() {
-        val files = cacheFilesLocked().sortedBy { path ->
-            runCatching {
-                Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis()
-            }.getOrDefault(0L)
+        // 遍历时直接复用文件属性。未超限无需排序，超限时比较器也不再反复访问存储。
+        data class Entry(val path: Path, val size: Long, val modified: Long)
+        val files = mutableListOf<Entry>()
+        var total = 0L
+        try {
+            Files.walkFileTree(rootPath, object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (attrs.isRegularFile && isWithinRoot(file) && !file.fileName.toString().endsWith(".part")) {
+                        files.add(Entry(file, attrs.size(), attrs.lastModifiedTime().toMillis()))
+                        total += attrs.size()
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult = FileVisitResult.CONTINUE
+            })
+        } catch (_: IOException) {
+            return
         }
-        var total = files.sumOf { path -> fileSize(path) }
         val limit = maxSizeLimit.coerceAtLeast(1L)
-        if (total > limit) {
-            val targetSize = (limit * 9L / 10L).coerceAtLeast(0L)
-            for (file in files) {
-                if (total <= targetSize) break
-                val size = fileSize(file)
-                if (runCatching { Files.deleteIfExists(file) }.getOrDefault(false)) total -= size
-            }
+        if (total <= limit) return
+        files.sortBy { it.modified }
+        val targetSize = (limit * 9L / 10L).coerceAtLeast(0L)
+        for (file in files) {
+            if (total <= targetSize) break
+            if (runCatching { Files.deleteIfExists(file.path) }.getOrDefault(false)) total -= file.size
         }
         deleteEmptyDirectoriesLocked()
     }

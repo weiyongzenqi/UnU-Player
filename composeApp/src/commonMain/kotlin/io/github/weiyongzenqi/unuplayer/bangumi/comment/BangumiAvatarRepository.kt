@@ -2,11 +2,11 @@ package io.github.weiyongzenqi.unuplayer.bangumi.comment
 
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
 import io.github.weiyongzenqi.unuplayer.webdav.createStrictHttpClient
-import io.ktor.client.request.header
-import io.ktor.client.request.prepareGet
+import io.github.weiyongzenqi.unuplayer.bangumi.ImageKind
+import io.github.weiyongzenqi.unuplayer.bangumi.withImageRedirects
+import io.github.weiyongzenqi.unuplayer.core.network.isCompleteFileResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
-import io.ktor.http.isSuccess
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.Dispatchers
@@ -22,12 +22,8 @@ object BangumiAvatarRepository {
 
     suspend fun load(url: String): ByteArray = withContext(Dispatchers.IO) {
         cache.getOrLoad(url, refresh = false) {
-            httpClient.prepareGet(url) {
-                header(HttpHeaders.Accept, "image/avif,image/webp,image/png,image/jpeg")
-                io.github.weiyongzenqi.unuplayer.bangumi.bangumiImageRequestHeaders(url)
-                    .forEach { (name, value) -> header(name, value) }
-            }.execute { response ->
-                if (!response.status.isSuccess()) {
+            httpClient.withImageRedirects(url, ImageKind.AVATAR, maxRedirects = 4) { response ->
+                if (!response.isCompleteFileResponse) {
                     response.bodyAsChannel().cancel(null)
                     throw BangumiAvatarException("头像请求失败：HTTP ${response.status.value}")
                 }
@@ -55,19 +51,21 @@ private suspend fun readLimitedAvatar(channel: ByteReadChannel): ByteArray = try
 
 /**
  * 限长读取图片响应体(头像与评论内容图片共用):
- * 预分配 maxBytes+1, readAvailable 循环读取; 实际读到超过 maxBytes 抛 [ImageBytesLimitExceededException],
+ * 采用 16 KiB 起按需扩展的缓冲, readAvailable 循环读取; 实际读到超过 maxBytes 抛 [ImageBytesLimitExceededException],
  * 最后 cancel 通道。
  */
 internal suspend fun readLimitedImageBytes(channel: ByteReadChannel, maxBytes: Int): ByteArray = try {
-    val bytes = ByteArray(maxBytes + 1)
+    var bytes = ByteArray(minOf(maxBytes + 1, 16 * 1024))
     var total = 0
-    while (total < bytes.size) {
+    while (total <= maxBytes) {
+        if (total == bytes.size) bytes = bytes.copyOf(minOf(maxBytes + 1, bytes.size * 2))
         val read = channel.readAvailable(bytes, total, bytes.size - total)
         if (read <= 0) break
         total += read
     }
     if (total > maxBytes) throw ImageBytesLimitExceededException()
-    bytes.copyOf(total)
+    check(total > 0) { "图片内容为空" }
+    if (total == bytes.size) bytes else bytes.copyOf(total)
 } finally {
     channel.cancel(null)
 }

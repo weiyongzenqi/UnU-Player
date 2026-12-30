@@ -1,0 +1,34 @@
+<UserControl
+    x:Class="UnUPlayer.App.Player.PlaybackTimeline"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    IsTabStop="True" UseSystemFocusVisuals="True" AllowFocusOnInteraction="False"
+    AutomationProperties.Name="播放进度（秒）"
+    AutomationProperties.HelpText="方向键前后跳转五秒，Home 回到开头，End 跳至结尾">
+    <Grid x:Name="Surface" Background="Transparent" Height="22"
+          PointerPressed="Surface_Pressed" PointerReleased="Surface_Released"
+          PointerMoved="Surface_Moved" PointerEntered="Surface_Moved" PointerExited="Surface_Exited"
+          PointerCanceled="Surface_Canceled" PointerCaptureLost="Surface_Canceled">
+        <Grid x:Name="Track" Height="4" VerticalAlignment="Center" IsHitTestVisible="False">
+            <Border Background="#52FFFFFF" CornerRadius="3"/>
+            <Border x:Name="Played" Background="#77A2FF" CornerRadius="3" HorizontalAlignment="Left" Width="0"/>
+        </Grid>
+        <Ellipse x:Name="Knob" HorizontalAlignment="Left" VerticalAlignment="Center" Width="12" Height="12"
+                 Stroke="#77A2FF" StrokeThickness="2" Fill="White" IsHitTestVisible="False">
+            <Ellipse.RenderTransform>
+                <TranslateTransform x:Name="KnobOffset"/>
+            </Ellipse.RenderTransform>
+        </Ellipse>
+        <Canvas IsHitTestVisible="False">
+            <Border x:Name="Bubble" Visibility="Collapsed" Canvas.Top="-27" Height="26"
+                    Background="#F2192232" BorderBrush="#44FFFFFF" BorderThickness="1" CornerRadius="7">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="BubbleOffset"/>
+                </Border.RenderTransform>
+                <TextBlock x:Name="PreviewTime" FontFamily="Consolas" Foreground="White"
+                           FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"
+                           HorizontalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
+            </Border>
+        </Canvas>
+    </Grid>
+</UserControl>

@@ -99,6 +99,7 @@ import io.github.weiyongzenqi.unuplayer.library.MediaSourceCache
 import io.github.weiyongzenqi.unuplayer.library.ScanConfig
 import io.github.weiyongzenqi.unuplayer.library.ScanResult
 import io.github.weiyongzenqi.unuplayer.library.ScanMode
+import io.github.weiyongzenqi.unuplayer.library.allowsAutomaticScrape
 import io.github.weiyongzenqi.unuplayer.library.ScrapeSource
 import io.github.weiyongzenqi.unuplayer.library.ScrapedEpisode
 import io.github.weiyongzenqi.unuplayer.library.ScrapedImage
@@ -386,6 +387,7 @@ fun AnimeDetailScreen(
         show
     }
     val activeShowOnlineMeta = activeShow?.let { onlineShowMetaByShowId[it.id] }
+    val canAutoScrape = library.allowsAutomaticScrape(activeShow?.library_id, globalSettings.recognizeAnime)
 
     // 缓存子目录必须跟随当前物理分段，避免同 TMDB 同季的上下部分复用错误图片。
     val showKey = activeShow?.cacheKey ?: "unknown"
@@ -660,6 +662,7 @@ fun AnimeDetailScreen(
         localCommentEpisodes,
         pagerState.settledPage,
         globalSettings.recognizeAnime,
+        canAutoScrape,
         commentSubjectResolutionKey,
         detailsReady,
         loadError,
@@ -693,7 +696,7 @@ fun AnimeDetailScreen(
             subject = commentSubjectId,
             episodes = localCommentEpisodes,
             active = page == 1,
-            preloadFirstPage = true,
+            preloadFirstPage = canAutoScrape,
             initialMode = BangumiCommentMode.REVIEWS,
             bangumiEpisodeOffset = currentSeason.bangumi_offset,
         )
@@ -941,7 +944,7 @@ fun AnimeDetailScreen(
                     // 重新读取全季缺项；若当前自动任务仍在运行，代次变更会取消旧快照
                     // 并由仲裁器在旧任务收尾后启动新一轮。
                     // 用户本次进入已「停止」(单次/永久关闭)时不复活, 与停止确认的承诺一致。
-                    if (!autoScrapeStoppedThisVisit) {
+                    if (canAutoScrape && !autoScrapeStoppedThisVisit) {
                         autoScrapeTriggered.value = false
                         autoScrapeGeneration++
                     }
@@ -956,7 +959,11 @@ fun AnimeDetailScreen(
     }
 
     // 该番剧是否已被用户「永久关闭自动刮削」(菜单恢复项显示用)。
-    LaunchedEffect(activeShow?.id, activeShow?.show_path) {
+    LaunchedEffect(activeShow?.id, activeShow?.show_path, canAutoScrape) {
+        if (!canAutoScrape) {
+            autoScrapeSuppressed = false
+            return@LaunchedEffect
+        }
         val s = activeShow ?: return@LaunchedEffect
         autoScrapeSuppressed = runSuspendCatching {
             scrapedRepo.isAutoScrapeSuppressed(library.id, s.show_path)
@@ -1151,11 +1158,12 @@ fun AnimeDetailScreen(
     // 修复(2026-08-13): 不再等待 48h 深探测(libraryRefreshReady)完成——老番剧每次进入先做完整
     // 深扫描(逐季 PROPFIND, 慢源可分钟级)且失败不自愈, 刮削被门住即"点进番剧概率性不刮削、
     // 反复进出几次才开始"。深探测降级为后台补充刷新, 与本效果并行; 刮削只依赖初始详情加载。
-    LaunchedEffect(activeShow?.id, scraper, detailsReady, autoScrapeGeneration, globalSettings.recognizeAnime, loadError) {
+    LaunchedEffect(activeShow?.id, scraper, detailsReady, autoScrapeGeneration, canAutoScrape, loadError) {
         if (!detailsReady || loadError != null) return@LaunchedEffect
         val s = activeShow ?: return@LaunchedEffect
-        if (!globalSettings.recognizeAnime) {
-            // 番剧识别关闭: 不读在线刮削状态、不发任何请求; 保留本地集照兜底路径。
+        if (!canAutoScrape) {
+            // NFO 库和关闭番剧识别的库均保留本地抽帧，禁用整部匹配、图片补全和强制重试。
+            forceAutoScrape.value = false
             episodeThumbFallbackDecision = initialEpisodeThumbFallbackDecision(
                 needsOnlineScrape = true,
                 canRunAutoScrape = false,
@@ -1366,7 +1374,7 @@ fun AnimeDetailScreen(
                 val previousForceAutoScrape = forceAutoScrape.value
                 episodeThumbFallbackDecision = EpisodeThumbFallbackDecision.WAIT_FOR_ONLINE_MATCH
                 autoScrapeTriggered.value = false
-                forceAutoScrape.value = true
+                forceAutoScrape.value = canAutoScrape
                 val clearResult = runSuspendCatching { scrapedRepo.clearShowCache(target.id) }
                 if (clearResult.isFailure) {
                     episodeThumbFallbackDecision = previousDecision
@@ -1593,7 +1601,7 @@ fun AnimeDetailScreen(
                                     openScrapeDialog(defaultScrapeDialogSource, autoSearch = true)
                                 },
                             )
-                            if (autoScrapeSuppressed) {
+                            if (canAutoScrape && autoScrapeSuppressed) {
                                 DropdownMenuItem(
                                     text = { Text("重新开启自动刮削") },
                                     enabled = globalSettings.recognizeAnime && scraper != null && activeShow != null &&
@@ -2309,7 +2317,10 @@ fun AnimeDetailScreen(
         AlertDialog(
             onDismissRequest = { showClearCacheDialog = false },
             title = { Text("刷新(清除缓存)") },
-            text = { Text("「${activeShow?.title}」\n\n将清除海报、头图和集照缓存，重置隐藏状态并重新扫描。\n标记、在线身份、刮削文本和播放进度保留，图片会重新下载。\n\n适用于图片缓存失效或元数据异常时。") },
+            text = {
+                val recovery = if (canAutoScrape) "在线图片会自动补全。" else "需要在线图片时可手动补刮。"
+                Text("「${activeShow?.title}」\n\n将清除海报、头图和集照缓存，重置隐藏状态并重新扫描。\n标记、在线身份、刮削文本和播放进度保留。$recovery")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {

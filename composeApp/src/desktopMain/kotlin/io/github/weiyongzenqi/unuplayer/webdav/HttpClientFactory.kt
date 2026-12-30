@@ -152,6 +152,8 @@ actual fun createHttpClient(): HttpClient = sharedHttpClient
 actual fun createStrictHttpClient(): HttpClient = strictHttpClientDelegate.value
 
 actual fun closeSharedHttpClient() {
+    val images = io.github.weiyongzenqi.unuplayer.core.network.coilImageHttpClient
+    if (images.isInitialized()) images.value.close()
     closeSharedMediaServerTransport()
     if (strictHttpClientDelegate.isInitialized()) strictHttpClientDelegate.value.close()
     if (sharedHttpClientDelegate.isInitialized()) sharedHttpClientDelegate.value.close()

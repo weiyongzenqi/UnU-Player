@@ -33,9 +33,16 @@ internal object DandanplayProxyConfig {
         "/dandan",
     )
 
+    internal fun createApi(): DandanplayApi {
+        val snapshot = io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.snapshot
+        return DandanplayApi(baseUrl = snapshot.endpoints.dandan.toString(), proxyApiKey = apiKey(snapshot))
+    }
+
     /** 运行时解密出 API Key。 */
-    fun apiKey(): String =
-        io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.apiKeyOverride().ifBlank {
+    fun apiKey(): String = apiKey(io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.snapshot)
+
+    private fun apiKey(snapshot: io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionSnapshot): String =
+        snapshot.apiKey.ifBlank {
             decodeObfuscatedClientValue(OBFUSCATED_GATEWAY_API_KEY_HEX, GATEWAY_CLIENT_MASK)
         }
 }

@@ -55,7 +55,14 @@ class WebDavConnectionRepository(
     }
 
     /** 预解析播放重定向，返回最终 URL 和仅对安全目标有效的认证头。 */
-    suspend fun preparePlayback(connectionId: String, playUrl: String): WebDavPlaybackRequest {
+    suspend fun preparePlayback(connectionId: String, playUrl: String): WebDavPlaybackRequest =
+        playbackClient(connectionId, playUrl).resolvePlaybackRequest(playUrl)
+
+    /** 从同一登记连接重建取样请求，客户端保留挂载路径约束。 */
+    suspend fun fetchRangeForHash(connectionId: String, playUrl: String): Pair<Long, String>? =
+        playbackClient(connectionId, playUrl).fetchRangeForHash(playUrl)
+
+    private suspend fun playbackClient(connectionId: String, playUrl: String): WebDavClient {
         val connection = loadAll().firstOrNull { it.id == connectionId }
             ?: error("找不到播放记录对应的 WebDAV 连接")
         check(!connection.credentialUnavailable) { "WebDAV 凭据已失效" }
@@ -67,7 +74,7 @@ class WebDavConnectionRepository(
             connection.baseUrl,
             connection.username,
             connection.password,
-        ).resolvePlaybackRequest(playUrl)
+        )
     }
 
     suspend fun save(connections: List<WebDavConnection>, allowCleartext: Boolean = false) {

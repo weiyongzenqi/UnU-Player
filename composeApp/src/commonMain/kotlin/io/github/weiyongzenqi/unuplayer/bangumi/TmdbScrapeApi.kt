@@ -35,7 +35,6 @@ class TmdbScrapeApi(
 ) {
     private val apiKeyOverride = apiKey
     private val baseUrlOverride = baseUrl
-    private val effectiveApiKey: String get() = apiKeyOverride ?: TmdbGatewayConfig.apiKey()
     private val gatewayBaseUrl: String get() = (baseUrlOverride ?: TmdbGatewayConfig.baseUrl()).trimEnd('/')
     private val json = Json {
         ignoreUnknownKeys = true
@@ -160,9 +159,11 @@ class TmdbScrapeApi(
         else "$imageBaseUrl/$size$path"
 
     private suspend fun executeGet(path: String, parameters: Map<String, String>): String {
-        val key = effectiveApiKey
+        val snapshot = io.github.weiyongzenqi.unuplayer.core.network.GatewayConnectionPolicy.snapshot
+        val current = snapshot.endpoints.tmdb.toString().trimEnd('/')
+        val base = baseUrlOverride?.trimEnd('/') ?: current
+        val key = apiKeyOverride ?: if (base == current) TmdbGatewayConfig.apiKey(snapshot) else ""
         require(key.isNotBlank()) { "TMDB Gateway API key 不能为空" }
-        val base = gatewayBaseUrl
         val requestUrl = base + path
         HostRateLimit.awaitUrl(requestUrl)
         RequestPacing.awaitSlot(key = "tmdb:$base", intervalMillis = MIN_REQUEST_INTERVAL_MS)

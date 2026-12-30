@@ -13,7 +13,7 @@ import io.github.weiyongzenqi.unuplayer.schedule.ScheduleWatchDeletion
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
-/** 扫描模式: NFO(tvshow.nfo 在线刮削) / ANCHOR(本地锚点封面+文件夹名, 不刮削元数据)。 */
+/** NFO 读取媒体源自带的元数据。锚点库可按设置自动联网补全。 */
 enum class ScanMode { NFO, ANCHOR }
 
 /** 刮削库源配置(对应 ScrapedLibrary 表, domain model; 表的 data class 用生成的 ScrapedLibrary)。 */
@@ -30,6 +30,10 @@ data class LibraryConfig(
     val scanMode: ScanMode = ScanMode.NFO,
     val anchorFilenames: List<String> = emptyList(),   // ANCHOR 锚点封面候选(大小写不敏感)
 )
+
+/** 自动任务须匹配数据归属，避免切库时拿新库的模式授权旧库。手动补刮不走这里。 */
+internal fun LibraryConfig.allowsAutomaticScrape(ownerLibraryId: Long?, recognizeAnime: Boolean): Boolean =
+    recognizeAnime && ownerLibraryId == id && scanMode == ScanMode.ANCHOR
 
 /** 时间表标题兜底匹配所需的最小番剧投影。 */
 data class LibraryShowTitle(

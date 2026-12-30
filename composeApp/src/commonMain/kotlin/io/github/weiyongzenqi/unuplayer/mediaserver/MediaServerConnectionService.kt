@@ -118,7 +118,9 @@ class MediaServerConnectionService(
     suspend fun openPlayback(
         connectionId: String,
         request: MediaServerPlaybackRequest,
-    ): MediaServerPreparedPlayback = openStoredCatalog(connectionId).preparePlaybackSession(request)
+        // 仅在播放器已准备好接收独立临时目标时预解析。其他调用方只取得原始禁跳转计划。
+        resolveRedirects: Boolean = false,
+    ): MediaServerPreparedPlayback = openStoredCatalog(connectionId).preparePlaybackSession(request, resolveRedirects)
 
     private suspend fun openStoredCatalog(connectionId: String): StoredMediaServerCatalogSource {
         val summary = repository.loadSummaries().firstOrNull { it.id == connectionId }

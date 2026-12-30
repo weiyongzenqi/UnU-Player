@@ -262,3 +262,26 @@ JNA                       LGPL-2.1 / Apache-2.0                 https://github.c
 注：GNU GPL 没有 2.1 版，2.1 只属于 LGPL；mpv 本体为 GPL-2.0-or-later。
 mpv 的各构建仓库(libmpv-android / mpv-android / mpv-winbuild)自身为 MIT 许可，
 但其构建/分发的 mpv 二进制为 GPL-2.0+。本组合作品整体按 GNU GPLv3(或更高版本)分发。
+
+================================================================================
+Windows 原生版组件（windows/ 工程）
+================================================================================
+以下组件随 Windows 原生版（x64 NativeAOT / ARM64 CoreCLR 自包含产物、安装器与便携 ZIP）分发：
+
+.NET 10 Runtime / NativeAOT   MIT                    https://github.com/dotnet/runtime
+Windows App SDK 2.7.2 / WinUI 3 Microsoft 软件许可条款  https://github.com/microsoft/WindowsAppSDK
+  （许可证全文见随包 licenses/WindowsAppSDK-License.txt；第三方声明见 licenses/WindowsAppSDK-Notice.txt）
+Windows App SDK AI/ML 组件    Microsoft 软件许可条款  （见随包 licenses/WindowsAppSDK-ML-License.txt）
+Vortice.Direct3D11 / D3DCompiler 3.9.0  MIT           https://github.com/amerkoleci/Vortice.Windows
+Microsoft.Data.Sqlite 10.0.16 MIT                     https://github.com/dotnet/efcore
+SQLitePCLRaw                 Apache-2.0               https://github.com/ericsink/SQLitePCL.raw
+SQLite                        Public Domain            https://www.sqlite.org/copyright.html
+Vulkan Loader                 Apache-2.0               https://github.com/KhronosGroup/Vulkan-Loader
+  （许可证全文见随包 licenses/VulkanRT-License.txt）
+libmpv / mpv (Windows 构建)   GPL-2.0-or-later         https://mpv.io/
+  （随包 libmpv-2.dll 来自 zhongfly/mpv-winbuild，见上方构建仓库与 GPL 说明）
+FFmpeg（mpv 依赖）             LGPL-2.1+ / GPL-2.0+    https://ffmpeg.org/
+
+注：Windows App SDK 自包含发布目录还包含其随附的 Microsoft 运行时组件，按其随附许可与
+licenses/WindowsAppSDK-Notice.txt 中的第三方声明分发。Android 侧组件清单见上表；旧 Kotlin
+Windows 端已暂停构建，仅保留作参考。

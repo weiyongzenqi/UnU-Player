@@ -53,8 +53,10 @@ installer/windows/Output/
 
 # ===== 开发流程 / 会话 / 记忆 / 调研(公开版默认不含) =====
 .claude/
+.zcode/
 memory/
 1.md
 AGENTS.md
 CLAUDE.md
 help.md
+windows/design-tokens.md

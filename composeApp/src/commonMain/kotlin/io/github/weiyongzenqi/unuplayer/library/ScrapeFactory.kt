@@ -3,13 +3,12 @@ package io.github.weiyongzenqi.unuplayer.library
 import io.github.weiyongzenqi.unuplayer.bangumi.BangumiScrapeApi
 import io.github.weiyongzenqi.unuplayer.bangumi.TmdbScrapeApi
 import io.github.weiyongzenqi.unuplayer.bangumi.gatewayEndpointOrNull
-import io.github.weiyongzenqi.unuplayer.core.media.MediaEntry
 import io.github.weiyongzenqi.unuplayer.core.media.MediaSourceKind
 import io.github.weiyongzenqi.unuplayer.core.platform.platformFileLength
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DandanplayApi
 import io.github.weiyongzenqi.unuplayer.danmaku.source.DandanplayProxyConfig
 import io.github.weiyongzenqi.unuplayer.danmaku.source.calcDanmakuHash
-import io.github.weiyongzenqi.unuplayer.danmaku.source.remoteHashForUrl
+import io.github.weiyongzenqi.unuplayer.webdav.WebDavSource
 import io.github.weiyongzenqi.unuplayer.domain.SettingsState
 import io.github.weiyongzenqi.unuplayer.domain.bangumiEndpoints
 import kotlinx.coroutines.Dispatchers
@@ -50,7 +49,7 @@ object ScrapeFactory {
 
     fun dandanplayApiFor(settings: SettingsState): DandanplayApi? = when {
         settings.dandanplayUseProxy ->
-            DandanplayApi(baseUrl = DandanplayProxyConfig.proxyUrl(), proxyApiKey = DandanplayProxyConfig.apiKey())
+            DandanplayProxyConfig.createApi()
         settings.dandanplayAppId.isNotBlank() ->
             DandanplayApi(settings.dandanplayAppId, settings.dandanplayAppSecret)
         else -> null
@@ -59,12 +58,12 @@ object ScrapeFactory {
     /** 时间表补 animeId 始终可走内置网关，不受用户关闭播放弹幕代理影响。 */
     fun scheduleDandanplayApiFor(settings: SettingsState): DandanplayApi =
         dandanplayApiFor(settings)
-            ?: DandanplayApi(baseUrl = DandanplayProxyConfig.proxyUrl(), proxyApiKey = DandanplayProxyConfig.apiKey())
+            ?: DandanplayProxyConfig.createApi()
 
     /**
      * 每季至多 1 文件前 16MB MD5 + size(见设计 §3 ②, 绝不遍历全集):
      * - LOCAL: 直接读文件(platformFileLength + calcDanmakuHash)
-     * - WEBDAV: 经 [MediaSourceCache] 租用来源 resolvePlayMedia 取 URL + 认证头, Range GET 前 16MB
+     * - WEBDAV: 经 [MediaSourceCache] 租用来源并在其挂载范围内独立签发 Range GET。
      * 媒体服务器(Jellyfin/Emby)/其他来源: null(跳过 hash, 回落文件名匹配)
      */
     fun buildHashProvider(
@@ -79,14 +78,7 @@ object ScrapeFactory {
         }
         MediaSourceKind.WEBDAV -> { videoPath ->
             mediaSourceCache.withSource(library) { source ->
-                val entry = MediaEntry(
-                    name = videoPath.substringAfterLast('/').ifBlank { "video" },
-                    path = videoPath,
-                    isDirectory = false,
-                )
-                val media = source.resolvePlayMedia(entry)
-                val auth = media.headers["Authorization"] ?: ""
-                remoteHashForUrl(media.url, auth)
+                (source as? WebDavSource)?.fetchRangeForHash(videoPath)
             }
         }
         else -> null

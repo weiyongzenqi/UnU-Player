@@ -3,6 +3,8 @@ package io.github.weiyongzenqi.unuplayer.mediaserver
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.media.MediaSourceKind
 import io.github.weiyongzenqi.unuplayer.core.platform.PlatformFile
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -90,14 +92,29 @@ internal class StoredMediaServerCatalogSource(
 
     internal suspend fun preparePlaybackSession(
         request: MediaServerPlaybackRequest,
+        resolveRedirects: Boolean,
     ): MediaServerPreparedPlayback = withSessionRetry { activeSession ->
         val plan = api.preparePlayback(activeSession, request)
+        val policy = MediaServerResourcePolicy(activeSession.apiBaseUrl, activeSession.accessToken)
         // 弹幕 hint: 整段 runSuspendCatching 静默降级, 失败(含 detail 401/网络/解析) -> hint=null,
         // plan 照常返回, 播放不受影响。preparePlayback 本身仍受 withSessionRetry 401 重建保护;
         // detail 的 401 不向上抛(避免重跑 preparePlayback 生成新 PlaySessionId), 走 hint=null 回退哈希。
-        val hint = runSuspendCatching { buildDanmakuHint(activeSession, request.itemId) }.getOrNull()
+        // 解析直放跳转时可同时取弹幕提示。任一外部取消都取消同一作用域中的两个请求。
+        val (stream, hint) = coroutineScope {
+            val metadata = async {
+                runSuspendCatching { buildDanmakuHint(activeSession, request.itemId) }.getOrNull()
+            }
+            val stream = if (resolveRedirects) {
+                policy.resolveStream(plan.url, plan.headers)
+            } else {
+                MediaServerPlaybackStream(plan.url, plan.headers)
+            }
+            stream to metadata.await()
+        }
         MediaServerPreparedPlayback(
             plan = plan.copy(danmakuHint = hint),
+            resourcePolicy = policy,
+            stream = stream,
             reporter = MediaServerSessionReporter(
                 api = api,
                 session = activeSession,

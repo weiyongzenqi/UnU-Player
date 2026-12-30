@@ -159,12 +159,12 @@ class WebDavPlaybackRedirectTest {
         val requests = CopyOnWriteArrayList<String>()
         val server = server { exchange ->
             requests += exchange.requestURI.path
-            val next = exchange.requestURI.path.removePrefix("/hop/").toIntOrNull() ?: 0
-            if (next >= 8) respond(exchange, 206) else redirect(exchange, "/hop/${next + 1}")
+            val next = exchange.requestURI.path.removePrefix("/dav/hop/").toIntOrNull() ?: 0
+            if (next >= 8) respond(exchange, 206) else redirect(exchange, "/dav/hop/${next + 1}")
         }.also { it.start() }
         val loop = server { exchange ->
             requests += exchange.requestURI.path
-            redirect(exchange, "/loop")
+            redirect(exchange, "/dav/loop")
         }.also { it.start() }
         val client = HttpClient(OkHttp)
         try {

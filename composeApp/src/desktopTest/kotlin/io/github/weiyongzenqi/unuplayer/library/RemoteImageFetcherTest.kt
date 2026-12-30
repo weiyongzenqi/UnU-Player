@@ -28,7 +28,7 @@ class RemoteImageFetcherTest {
             RemoteImageFetcher.resolveRedirect("https://example.com/posters/source.jpg?size=large", "?size=small"),
         )
         assertEquals(
-            "https://example.com/posters/source.jpg#preview",
+            "https://example.com/posters/source.jpg?size=large",
             RemoteImageFetcher.resolveRedirect("https://example.com/posters/source.jpg?size=large", "#preview"),
         )
     }

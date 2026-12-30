@@ -24,6 +24,32 @@ import kotlin.test.assertTrue
 class PosterCacheAndroidHostTest {
 
     @Test
+    fun trimOnlyEvictsOldestPublishedFilesWhenOverBudget() = runBlocking {
+        val root = Files.createTempDirectory("unu-poster-trim-").toFile()
+        try {
+            val cache = PosterCache(root, trimIntervalMillis = Long.MAX_VALUE)
+            val files = (1..3).map { i ->
+                val file = assertNotNull(cache.get("show", "p$i.jpg", "id$i", 1024L) { part ->
+                    part.writeBytes(ByteArray(40))
+                    true
+                })
+                assertTrue(file.setLastModified(1_700_000_000_000L + i * 10_000L))
+                file
+            }
+            val pending = File(files.first().parentFile, "download.part").apply { writeBytes(ByteArray(100)) }
+            cache.trimToCurrentLimit()
+            assertTrue(files.all { it.isFile })
+            cache.updateMaxSizeBytes(100L)
+            assertFalse(files.first().exists())
+            assertTrue(files.drop(1).all { it.isFile })
+            assertTrue(pending.isFile)
+            assertEquals(80L, cache.sizeBytes())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `节流开启时连续publish不触发trim`() = runBlocking {
         val root = Files.createTempDirectory("unu-poster-cache-test-").toFile()
         try {

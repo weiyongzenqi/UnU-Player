@@ -1,6 +1,7 @@
 package io.github.weiyongzenqi.unuplayer.library
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import io.github.weiyongzenqi.unuplayer.core.coroutines.runSuspendCatching
 import io.github.weiyongzenqi.unuplayer.core.media.MediaSource
 import io.github.weiyongzenqi.unuplayer.core.platform.platformTimeMillis
@@ -24,7 +26,7 @@ import io.github.weiyongzenqi.unuplayer.domain.SettingsState
  * 扫描 job 被连带取消(扫描中断, 非仅状态丢失)。故把扫描 job + 状态提到进程级 scope,
  * 与 composable 生命周期解耦: 切 tab / 进详情 / Activity 不重建都不影响进行中的扫描。
  *
- * **阻塞重复触发**: [startScan]/[rescanCurrent] 开头检查 `scanJob?.isActive`, 进行中直接返回,
+ * **阻塞重复触发**: [startScan]/[rescanCurrent] 在旧任务完成资源清理之前直接返回,
  * 满足"扫描中不能再次触发"的需求。
  *
  * **source 生命周期**: 协调器内部用 [mediaSourceFactory] 自建扫描用 [MediaSource],
@@ -52,6 +54,7 @@ class PosterWallScanCoordinator(
 
     private val _state = MutableStateFlow(ScanState())
     val state: StateFlow<ScanState> = _state.asStateFlow()
+    val followUps = ScanFollowUps(scrapedRepo)
 
     /** 进程级 scope: 切 tab/进详情不取消。SupervisorJob 保证单次扫描失败不波及 scope。 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -65,20 +68,17 @@ class PosterWallScanCoordinator(
 
     /** 递归扫描；普通刷新只深入未知番剧路径，force=true 强制刷新已记录番剧。进行中则忽略。 */
     fun startScan(library: LibraryConfig, settings: SettingsState, force: Boolean) {
-        if (scanJob?.isActive == true) return  // 阻塞重复触发
-        beginScan(library, force = force, rescanCurrent = false)
-        scanJob = scope.launch { runScan(library, settings, force = force, rescanCurrent = false) }
+        beginScan(library, settings, force = force, rescanCurrent = false)
     }
 
     /** 增量重扫当前目录(只扫 rootPath 下未记录子目录)。进行中则忽略。 */
     fun rescanCurrent(library: LibraryConfig, settings: SettingsState) {
-        if (scanJob?.isActive == true) return
-        beginScan(library, force = false, rescanCurrent = true)
-        scanJob = scope.launch { runScan(library, settings, force = false, rescanCurrent = true) }
+        beginScan(library, settings, force = false, rescanCurrent = true)
     }
 
     /** 停止扫描: 只请求取消，等 source 关闭和扫描 job 收尾后再发布已停止。 */
     fun stopScan() {
+        _state.value.libraryId?.let(followUps::discard)
         if (scanJob?.isActive != true && !_state.value.isScanning) return
         stopRequested = true
         _state.update { current ->
@@ -89,6 +89,7 @@ class PosterWallScanCoordinator(
 
     /** 平台应用退出时调用，停止后台扫描并释放进程级 scope。 */
     fun close() {
+        followUps.discardAll()
         stopRequested = true
         scanJob?.cancel()
         scope.cancel()
@@ -97,8 +98,18 @@ class PosterWallScanCoordinator(
         }
     }
 
-    private fun beginScan(library: LibraryConfig, force: Boolean, rescanCurrent: Boolean) {
+    private fun beginScan(library: LibraryConfig, settings: SettingsState, force: Boolean, rescanCurrent: Boolean) {
+        if (!scope.isActive || scanJob?.isCompleted == false || _state.value.isScanning) return
         stopRequested = false
+        val ticket = followUps.begin(library, settings)
+        var completed: ScanState? = null
+        var canFollowUp = false
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val (result, eligible) = runScan(library, settings, force, rescanCurrent)
+            completed = result
+            canFollowUp = eligible
+        }
+        scanJob = job
         _state.value = ScanState(
             isScanning = true,
             status = when {
@@ -108,14 +119,22 @@ class PosterWallScanCoordinator(
             },
             libraryId = library.id,
         )
+        // 即使在后台协程首次调度前被取消，也必须结束“正在停止”，并丢弃对应的联网意图。
+        job.invokeOnCompletion { error ->
+            val stopped = stopRequested || error != null
+            followUps.finish(ticket, !stopped && canFollowUp)
+            _state.value = completed?.takeUnless { stopped }
+                ?: _state.value.copy(isScanning = false, status = "已停止")
+        }
+        job.start()
     }
 
     private suspend fun runScan(
         library: LibraryConfig, settings: SettingsState, force: Boolean, rescanCurrent: Boolean,
-    ) {
+    ): Pair<ScanState, Boolean> {
         var src: MediaSource? = null
         try {
-            if (stopRequested) return
+            if (stopRequested) throw CancellationException()
             _state.update { current ->
                 current.copy(
                     status = if (rescanCurrent) "正在连接媒体源，准备重扫..." else "正在连接媒体源...",
@@ -130,14 +149,13 @@ class PosterWallScanCoordinator(
                     ?.trim()
                     ?.take(180)
                     ?.takeIf { it.isNotEmpty() }
-                _state.value = ScanState(
+                return ScanState(
                     false,
                     if (detail == null) "无法创建数据源：连接或目录已不存在" else "无法创建数据源：$detail",
                     library.id,
                     0,
                     0,
-                )
-                return
+                ) to false
             }
             _state.update { current ->
                 current.copy(
@@ -177,7 +195,7 @@ class PosterWallScanCoordinator(
                 hasErrors -> "扫描失败"
                 else -> "完成"
             }
-            _state.value = ScanState(
+            val completed = ScanState(
                 isScanning = false,
                 status = outcome + ": 番剧 ${result.foundShows}, 剧集 ${result.foundEpisodes}" +
                     (if (result.skippedShows > 0) ", 跳过 ${result.skippedShows}" else "") +
@@ -193,6 +211,7 @@ class PosterWallScanCoordinator(
             if (settings.posterWallWalAutoCheckpoint) {
                 runSuspendCatching { scrapedRepo.checkpointTruncate() }
             }
+            return completed to (!interrupted && (!hasErrors || result.foundShows > 0))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -201,22 +220,13 @@ class PosterWallScanCoordinator(
                 ?.trim()
                 ?.take(180)
                 ?.takeIf { it.isNotEmpty() }
-            _state.value = ScanState(
+            return ScanState(
                 isScanning = false,
                 status = if (detail == null) "扫描失败" else "扫描失败：$detail",
                 libraryId = library.id,
-            )
+            ) to false
         } finally {
             runCatching { src?.close() }
-            if (stopRequested) {
-                _state.update { current ->
-                    if (current.isScanning && current.libraryId == library.id) {
-                        current.copy(isScanning = false, status = "已停止")
-                    } else {
-                        current
-                    }
-                }
-            }
         }
     }
 

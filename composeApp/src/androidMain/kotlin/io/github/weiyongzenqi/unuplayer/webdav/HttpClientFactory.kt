@@ -103,8 +103,12 @@ private val sharedConnectionPool = ConnectionPool()
 
 private val sharedHttpClientDelegate = lazy {
     HttpClient(OkHttp) {
+        // 只由文件 GET 策略逐跳重发请求，避免传输层绕过头部与降级校验。
+        followRedirects = false
         engine {
             config {
+                followRedirects(false)
+                followSslRedirects(false)
                 // P3⑲ 显式超时: OkHttp 默认各 10s 且长连无上限, 此处统一调整。
                 // connect 15s: 弱 Wi-Fi/TLS 握手比默认略宽松;
                 // read 60s: WebDAV 大目录 PROPFIND 与慢链路留足读取余量;
@@ -136,6 +140,8 @@ private val strictHttpClientDelegate = lazy {
         engine {
             config {
                 dns(io.github.weiyongzenqi.unuplayer.core.network.GatewayDns())
+                followRedirects(false)
+                followSslRedirects(false)
                 proxySelector(io.github.weiyongzenqi.unuplayer.core.network.GatewayProxySelector())
                 connectTimeout(15, TimeUnit.SECONDS)
                 readTimeout(60, TimeUnit.SECONDS)
@@ -153,6 +159,8 @@ actual fun createHttpClient(): HttpClient = sharedHttpClient
 actual fun createStrictHttpClient(): HttpClient = strictHttpClientDelegate.value
 
 actual fun closeSharedHttpClient() {
+    val images = io.github.weiyongzenqi.unuplayer.core.network.coilImageHttpClient
+    if (images.isInitialized()) images.value.close()
     closeSharedMediaServerTransport()
     if (strictHttpClientDelegate.isInitialized()) strictHttpClientDelegate.value.close()
     if (sharedHttpClientDelegate.isInitialized()) sharedHttpClientDelegate.value.close()
